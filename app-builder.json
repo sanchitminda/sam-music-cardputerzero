@@ -1,0 +1,30 @@
+{
+  "app_name": "SaM Music player",
+  "package_name": "cardputer-music",
+  "version": "0.1.0",
+
+  "store": {
+    "summary": "A clean music player with background playback.",
+    "description": "Browse your library and play local audio (MP3/FLAC/WAV/OGG/Opus) with a tidy 320x170 interface. Playback runs in a background daemon, so your music keeps going after you leave the app. Hardware media keys, repeat and shuffle are all supported.",
+    "locales": {
+      "ja": { "summary": "バックグラウンド再生対応のシンプルな音楽プレーヤー。" },
+      "zh-CN": { "summary": "简洁的音乐播放器，支持后台播放。" }
+    },
+    "icon": "assets/cardputer-music.png",
+    "screenshots": ["assets/screenshot-now-playing.png", "assets/screenshot-library.png"],
+    "categories": ["Media"],
+    "permissions": {
+      "camera": false,
+      "microphone": true,
+      "imu": false,
+      "network": false,
+      "additional_hardware": false,
+      "background_service": true,
+      "external_display": false
+    },
+    "author": { "display_name": "Sanchit Minda", "github": "sanchitminda", "email": "sanchitminda@gmail.com" },
+    "source_repo": "https://github.com/sanchitminda/cardputer-music",
+    "license": "MIT",
+    "share_code": "MUS1"
+  }
+}
