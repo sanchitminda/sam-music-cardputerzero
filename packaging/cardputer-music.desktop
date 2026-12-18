@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SaM Music player
+Comment=Music player with background playback
+Exec=env CP_FULLSCREEN=1 cardputer-music
+Icon=cardputer-music
+Terminal=false
+Categories=AudioVideo;Audio;Player;

@@ -1,0 +1,86 @@
+#pragma once
+// Shared wire protocol + small helpers for the daemon<->UI Unix socket.
+//
+// Transport: newline-delimited UTF-8 text over an AF_UNIX stream socket.
+//
+// UI -> daemon commands (one per line):
+//   HELLO                      request current state + full track list
+//   TOGGLE | PLAY | PAUSE | STOP
+//   NEXT | PREV
+//   PLAYINDEX <n>              play track n from the library
+//   SEEK <seconds>             absolute seek (float)
+//   SEEKREL <delta_seconds>    relative seek (float, may be negative)
+//   VOL <0-100>                set master volume
+//   VOLREL <delta>             adjust volume by delta (int)
+//   MUTETOGGLE
+//   REPEAT off|all|one
+//   SHUFFLE on|off
+//   RESCAN                     rescan the music directory
+//
+// daemon -> UI messages (one per line):
+//   STATE <state> <index> <count> <pos_ms> <dur_ms> <vol> <mute> <repeat> <shuffle>
+//       state  : stopped|playing|paused
+//       repeat : off|all|one      shuffle/mute : 0|1
+//   META <title>\t<artist>\t<album>      (current track; tab-separated)
+//   TRACKS_BEGIN <count>
+//   TRACK <index>\t<title>\t<artist>\t<dur_ms>
+//   TRACKS_END
+
+#include <cstdlib>
+#include <string>
+#include <unistd.h>
+
+namespace proto {
+
+inline std::string socket_path() {
+    if (const char* rt = std::getenv("XDG_RUNTIME_DIR")) {
+        if (rt[0] != '\0') return std::string(rt) + "/cardputer-music.sock";
+    }
+    return "/tmp/cardputer-music-" + std::to_string(::getuid()) + ".sock";
+}
+
+// Where the daemon writes the current track's extracted cover image.
+inline std::string cover_path() {
+    if (const char* rt = std::getenv("XDG_RUNTIME_DIR")) {
+        if (rt[0] != '\0') return std::string(rt) + "/cardputer-music-cover";
+    }
+    return "/tmp/cardputer-music-cover-" + std::to_string(::getuid());
+}
+
+// Cached, pre-scanned library (so startup is instant; refreshed in background).
+inline std::string cache_path() {
+    if (const char* c = std::getenv("XDG_CACHE_HOME")) {
+        if (c[0] != '\0') return std::string(c) + "/SaM-Music/playlist.tsv";
+    }
+    const char* home = std::getenv("HOME");
+    return std::string(home ? home : ".") + "/.cache/SaM-Music/playlist.tsv";
+}
+
+// List of library folders to scan (one path per line).
+inline std::string folders_file() {
+    const char* home = std::getenv("HOME");
+    return std::string(home ? home : ".") + "/.config/SaM-Music/folders";
+}
+
+// Default library location; overridable via $CP_MUSIC_DIR.
+inline std::string music_dir() {
+    if (const char* d = std::getenv("CP_MUSIC_DIR")) {
+        if (d[0] != '\0') return d;
+    }
+    const char* home = std::getenv("HOME");
+    return std::string(home ? home : ".") + "/Music";
+}
+
+inline bool has_audio_extension(const std::string& lower_path) {
+    static const char* exts[] = {".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a",
+                                 ".aac", ".wma", ".aiff", ".aif", ".mka", ".m4b",
+                                 ".ac3", ".alac", ".wv", ".ape"};
+    for (const char* e : exts) {
+        const size_t n = std::string(e).size();
+        if (lower_path.size() >= n && lower_path.compare(lower_path.size() - n, n, e) == 0)
+            return true;
+    }
+    return false;
+}
+
+} // namespace proto
