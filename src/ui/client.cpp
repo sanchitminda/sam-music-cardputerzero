@@ -37,14 +37,14 @@ void Client::spawn_daemon() {
     // Prefer the daemon that sits next to this binary; else rely on PATH.
     char exe[4096];
     ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    std::string daemon_path = "cardputer-musicd";
+    std::string daemon_path = "sam-musicd";
     bool have_path = false;
     if (n > 0) {
         exe[n] = '\0';
         std::string s(exe);
         const size_t slash = s.find_last_of('/');
         if (slash != std::string::npos) {
-            std::string cand = s.substr(0, slash + 1) + "cardputer-musicd";
+            std::string cand = s.substr(0, slash + 1) + "sam-musicd";
             struct stat st;
             if (::stat(cand.c_str(), &st) == 0) { daemon_path = cand; have_path = true; }
         }
@@ -52,8 +52,8 @@ void Client::spawn_daemon() {
 
     pid_t pid = ::fork();
     if (pid == 0) {
-        if (have_path) ::execl(daemon_path.c_str(), "cardputer-musicd", "--daemon", (char*)nullptr);
-        ::execlp("cardputer-musicd", "cardputer-musicd", "--daemon", (char*)nullptr);
+        if (have_path) ::execl(daemon_path.c_str(), "sam-musicd", "--daemon", (char*)nullptr);
+        ::execlp("sam-musicd", "sam-musicd", "--daemon", (char*)nullptr);
         _exit(127);
     }
     // The daemon double-forks, so our direct child exits almost immediately.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(cardputer-music LANGUAGES C CXX)
+project(sam-music LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -42,6 +42,7 @@ if(FFMPEG_FOUND)
   list(APPEND MUSICD_SRC src/daemon/ma_ffmpeg.cpp)
 endif()
 add_executable(cardputer-musicd ${MUSICD_SRC})
+set_target_properties(cardputer-musicd PROPERTIES OUTPUT_NAME sam-musicd)
 target_include_directories(cardputer-musicd PRIVATE
   ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(cardputer-musicd PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
@@ -74,11 +75,17 @@ add_executable(cardputer-music
   src/ui/theme.cpp
   src/ui/stb_impl.cpp
 )
+set_target_properties(cardputer-music PROPERTIES OUTPUT_NAME sam-music)
 target_include_directories(cardputer-music PRIVATE
   ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(cardputer-music PRIVATE PkgConfig::FREETYPE Threads::Threads m)
 
 install(TARGETS cardputer-music cardputer-musicd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-# Icon lives under a package-named directory so it is submission-path-compliant.
-# The launcher entry itself is created by the .deb postinst (see packaging/build-deb.sh).
-install(FILES assets/sam-music.png DESTINATION ${CMAKE_INSTALL_DATADIR}/cardputer-music RENAME icon.png OPTIONAL)
+# Ship the launcher entry + icon directly (store apps must provide the APPLaunch
+# .desktop; names are package-name-prefixed to satisfy the path policy). dpkg
+# installs/removes them, so no maintainer scripts are needed.
+install(FILES packaging/sam-music.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/APPLaunch/applications)
+install(FILES assets/sam-music.png
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/APPLaunch/share/images
+        RENAME sam-music.png)

@@ -35,7 +35,7 @@ class Client {
 public:
     ~Client();
 
-    // Connect to the daemon, spawning `cardputer-musicd --daemon` if needed.
+    // Connect to the daemon, spawning `sam-musicd --daemon` if needed.
     bool connect_or_spawn();
     // Re-attach to an already-running daemon after a dropped connection.
     bool reconnect() { return try_connect(); }

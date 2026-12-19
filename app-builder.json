@@ -1,6 +1,6 @@
 {
   "app_name": "SaM Music player",
-  "package_name": "cardputer-music",
+  "package_name": "sam-music",
   "version": "0.1.0",
 
   "store": {
@@ -10,7 +10,7 @@
       "ja": { "summary": "バックグラウンド再生対応のシンプルな音楽プレーヤー。" },
       "zh-CN": { "summary": "简洁的音乐播放器，支持后台播放。" }
     },
-    "icon": "assets/cardputer-music.png",
+    "icon": "assets/sam-music.png",
     "screenshots": ["assets/screenshot-now-playing.png", "assets/screenshot-library.png"],
     "categories": ["Media"],
     "permissions": {
@@ -23,7 +23,7 @@
       "external_display": false
     },
     "author": { "display_name": "Sanchit Minda", "github": "sanchitminda", "email": "sanchitminda@gmail.com" },
-    "source_repo": "https://github.com/sanchitminda/cardputer-music",
+    "source_repo": "https://github.com/sanchitminda/sam-music-cardputerzero",
     "license": "MIT",
     "share_code": "MUS1"
   }
