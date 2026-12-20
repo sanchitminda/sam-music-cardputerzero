@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,11 @@ struct UiTrack {
 struct BrowseItem {
     std::string name;
     int count = 0;
+};
+
+struct SourceItem {
+    std::string id, type, name;   // type: local | radio | subsonic | jellyfin
+    bool active = false;
 };
 
 struct Model {
@@ -41,6 +47,29 @@ struct Model {
     std::vector<int> queue;
     std::string queue_kind = "all";     // all | album | artist | folder | playlist
     std::string queue_name;
+
+    // Daemon settings (CONFIG messages) and the sleep timer.
+    std::map<std::string, int> config;
+    long long sleep_deadline_ms = 0;    // steady-clock ms; 0 = off
+
+    std::vector<int> upnext;            // Up next (library indices)
+    std::vector<int> search;            // last search results (library indices)
+
+    bool buffering = false;             // network stream connecting / refilling
+    std::vector<SourceItem> sources;
+    std::string last_error;             // latest ERROR message
+    int error_seq = 0;                  // bumps on every ERROR (UI shows a toast)
+    int srv_seq = 0;                    // bumps on every SRVRESULT
+    bool srv_ok = false;
+    std::string srv_msg;                // server id on success, reason on failure
+    const SourceItem* active_source() const {
+        for (const SourceItem& s : sources) if (s.active) return &s;
+        return nullptr;
+    }
+    int cfg(const std::string& key, int def) const {
+        auto it = config.find(key);
+        return it == config.end() ? def : it->second;
+    }
 
     int list_size() const { return queue.empty() ? (int)tracks.size() : (int)queue.size(); }
     // Library index of the song at list position `pos` (-1 if out of range).
@@ -82,4 +111,8 @@ private:
     bool receiving_folders_ = false;
     std::vector<BrowseItem> pending_browse_;
     bool receiving_browse_ = false;
+    std::vector<int> pending_search_;
+    bool receiving_search_ = false;
+    std::vector<SourceItem> pending_sources_;
+    bool receiving_sources_ = false;
 };

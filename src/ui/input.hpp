@@ -12,7 +12,10 @@ public:
     // Returns the next pressed/repeated KEY_* code, or -1 when no more are queued.
     // Non-blocking; call repeatedly until it returns -1.
     int next_key();
+    // True while a Shift key is held (tracked from press/release events).
+    bool shift() const { return shift_; }
 
 private:
     int fd_ = -1;
+    bool shift_ = false;
 };

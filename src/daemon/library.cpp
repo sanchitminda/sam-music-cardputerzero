@@ -139,7 +139,7 @@ bool load_cache(const std::string& file, std::vector<Track>& out) {
     int ch;
     auto flush = [&]() {
         if (line.empty()) return;
-        // path \t title \t artist \t album \t duration_ms
+        // path \t title \t artist \t album \t duration_ms [\t id \t art]
         std::vector<std::string> p;
         size_t start = 0, tab;
         while ((tab = line.find('\t', start)) != std::string::npos) {
@@ -151,6 +151,8 @@ bool load_cache(const std::string& file, std::vector<Track>& out) {
             Track t;
             t.path = p[0]; t.title = p[1]; t.artist = p[2]; t.album = p[3];
             t.duration_ms = std::strtol(p[4].c_str(), nullptr, 10);
+            if (p.size() > 5) t.id = p[5];
+            if (p.size() > 6) t.art = p[6];
             out.push_back(std::move(t));
         }
         line.clear();
@@ -171,9 +173,10 @@ void save_cache(const std::string& file, const std::vector<Track>& tracks) {
     FILE* f = std::fopen(file.c_str(), "w");
     if (!f) return;
     for (const Track& t : tracks) {
-        std::fprintf(f, "%s\t%s\t%s\t%s\t%ld\n", t.path.c_str(),
+        std::fprintf(f, "%s\t%s\t%s\t%s\t%ld\t%s\t%s\n", t.path.c_str(),
                      clean_field(t.title).c_str(), clean_field(t.artist).c_str(),
-                     clean_field(t.album).c_str(), t.duration_ms);
+                     clean_field(t.album).c_str(), t.duration_ms,
+                     clean_field(t.id).c_str(), clean_field(t.art).c_str());
     }
     std::fclose(f);
 }

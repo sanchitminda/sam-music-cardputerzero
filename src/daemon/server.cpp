@@ -3,6 +3,7 @@
 #include "protocol.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -101,7 +102,7 @@ void Server::open_jack() {
         if (sw[SW_HEADPHONE_INSERT / (8 * sizeof(unsigned long))] &
             (1UL << (SW_HEADPHONE_INSERT % (8 * sizeof(unsigned long))))) {
             jack_present_ = true;
-            player_.start_mic();
+            if (config_.get("headset_button")) player_.start_mic();
         }
     }
 }
@@ -119,7 +120,7 @@ void Server::on_jack() {
             jack_edge_ms_ = 0;             // cancel any unconfirmed insert (bounce)
             if (jack_present_) {           // real unplug after a sustained insert
                 jack_present_ = false;
-                player_.pause();
+                if (config_.get("pause_on_unplug")) player_.pause();
                 player_.stop_mic();
                 push_state(true);
             }
@@ -191,6 +192,7 @@ bool Server::start(const std::string& socket_path) {
     set_nonblocking(listen_fd_);
 
     if (::pipe(wake_pipe_) == 0) set_nonblocking(wake_pipe_[0]);
+    config_.load();
     open_jack();
     open_kbd();
 
@@ -198,6 +200,7 @@ bool Server::start(const std::string& socket_path) {
         std::fprintf(stderr, "musicd: audio engine init failed\n");
         return false;
     }
+    apply_config();
 
     // Load the folder list (default to the single music dir on first run).
     {
@@ -214,21 +217,284 @@ bool Server::start(const std::string& socket_path) {
     }
     if (folders_.empty()) folders_.push_back(music_dir_);
 
-    // Fast path: load the cached library instantly. Only do a blocking scan when
-    // there is no cache yet (first run). Either way we refresh in the background.
-    std::vector<Track> cached;
-    if (load_cache(proto::cache_path(), cached) && !cached.empty()) {
-        player_.set_library(std::move(cached));
-    } else {
-        std::vector<Track> v = scan_folders(folders_);
-        save_cache(proto::cache_path(), v);
-        player_.set_library(std::move(v));
+    store_.load();
+    local_ = std::make_shared<LocalSource>();
+    local_->set_folders(folders_);
+    radio_ = std::make_shared<RadioSource>();
+    radio_->set_stations(store_.stations);
+    for (const ServerDef& d : store_.servers) {
+        if (d.type == "subsonic") servers_.push_back(std::make_shared<SubsonicSource>(d));
+        else if (d.type == "jellyfin") servers_.push_back(std::make_shared<JellyfinSource>(d));
     }
-    start_scan();
+    apply_config();                       // stream quality now that servers exist
+    active_ = find_source(store_.active);
+    if (!active_) active_ = local_;
+    player_.set_resolver([this](const Track& t) { return active_->open_url(t); });
+
+    load_active_library();
+    restore_session();
+    // Local files and radio always refresh; a server only if "Sync on start" is on
+    // (or there is no cached song list yet).
+    const bool remote = active_->type() != "local" && active_->type() != "radio";
+    if (!remote || config_.get("sync_on_start") || player_.library().empty()) start_scan();
     return true;
 }
 
+std::shared_ptr<Source> Server::find_source(const std::string& id) const {
+    if (id == "local") return local_;
+    if (id == "radio") return radio_;
+    for (const auto& s : servers_) if (s->id() == id) return s;
+    return nullptr;
+}
+
+void Server::load_active_library() {
+    // Fast path: the cached song list. Without a cache, local files and radio
+    // load quickly enough to do now; a server is left to the background scan.
+    std::vector<Track> v;
+    const std::string cf = active_->cache_file();
+    if (!cf.empty() && load_cache(cf, v) && !v.empty()) {
+        player_.set_library(std::move(v));
+        return;
+    }
+    const std::string t = active_->type();
+    if (t == "local" || t == "radio") {
+        std::string err;
+        active_->load_library(v, err);
+        if (!cf.empty()) save_cache(cf, v);
+    }
+    player_.set_library(std::move(v));
+}
+
+void Server::use_source(const std::string& id) {
+    std::shared_ptr<Source> s = find_source(id);
+    if (!s || s == active_) return;
+    save_session();
+    active_ = s;
+    store_.active = id;
+    store_.save();
+    player_.set_library({});            // stops whatever was playing
+    queue_kind_ = "all";
+    queue_name_.clear();
+    load_active_library();
+    restore_session(false);             // only resumes if the last session was on this source
+    for (int fd : clients_) send_tracks(fd);
+    sync_queue(true);
+    push_state(true);
+    send_sources(-1);
+    start_scan();
+}
+
+void Server::send_sources(int fd) {
+    std::vector<std::shared_ptr<Source>> all = {local_, radio_};
+    for (const auto& s : servers_) all.push_back(s);
+    std::ostringstream os;
+    os << "SOURCES_BEGIN " << all.size() << '\n';
+    for (const auto& s : all)
+        os << "SOURCE " << s->id() << '\t' << s->type() << '\t' << sanitize(s->name()) << '\t'
+           << (s == active_ ? 1 : 0) << '\n';
+    os << "SOURCES_END\n";
+    if (fd < 0) broadcast(os.str());
+    else send_to(fd, os.str());
+}
+
+void Server::add_server(int fd, const std::string& args) {
+    // type \t name \t url \t user \t password \t insecure
+    std::vector<std::string> f;
+    size_t start = 0, tab;
+    while ((tab = args.find('\t', start)) != std::string::npos) { f.push_back(args.substr(start, tab - start)); start = tab + 1; }
+    f.push_back(args.substr(start));
+    if (f.size() < 5) { send_to(fd, "SRVRESULT error missing fields\n"); return; }
+    std::string url = f[2];
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) url = "https://" + url;
+    const bool insecure = f.size() > 5 && f[5] == "1";
+
+    ServerDef d;
+    std::shared_ptr<Source> src;
+    std::string err;
+    if (f[0] == "subsonic") {
+        d = SubsonicSource::make_def(f[1], url, f[3], f[4], insecure);
+        src = std::make_shared<SubsonicSource>(d);
+        if (!src->ping(err)) { send_to(fd, "SRVRESULT error " + sanitize(err) + "\n"); return; }
+    } else if (f[0] == "jellyfin") {
+        if (!JellyfinSource::login(f[1], url, f[3], f[4], insecure, d, err)) {
+            send_to(fd, "SRVRESULT error " + sanitize(err) + "\n");
+            return;
+        }
+        src = std::make_shared<JellyfinSource>(d);
+    } else {
+        send_to(fd, "SRVRESULT error unsupported server type\n");
+        return;
+    }
+
+    src->set_max_kbps(config_.get("stream_quality"));
+    servers_.push_back(src);
+    store_.servers.push_back(d);
+    store_.save();
+    send_sources(-1);
+    send_to(fd, "SRVRESULT ok " + d.id + "\n");
+}
+
+void Server::remove_server(const std::string& id) {
+    auto it = std::find_if(servers_.begin(), servers_.end(),
+                           [&](const auto& s) { return s->id() == id; });
+    if (it == servers_.end()) return;
+    if (*it == active_) use_source("local");
+    std::remove((*it)->cache_file().c_str());
+    servers_.erase(it);
+    store_.servers.erase(std::remove_if(store_.servers.begin(), store_.servers.end(),
+                                        [&](const ServerDef& d) { return d.id == id; }),
+                         store_.servers.end());
+    store_.save();
+    send_sources(-1);
+}
+
+void Server::save_stations() {
+    store_.stations = radio_->stations();
+    store_.save();
+    if (active_ == radio_) start_scan();
+}
+
+void Server::apply_config() {
+    player_.set_prev_restart(config_.get("prev_restart"));
+    player_.set_buffer_ms(config_.get("stream_buffer") * 1000);
+    for (const auto& s : servers_) s->set_max_kbps(config_.get("stream_quality"));
+    if (!config_.get("headset_button")) player_.stop_mic();
+    else if (jack_present_) player_.start_mic();
+}
+
+void Server::set_config(const std::string& key, int value) {
+    if (!config_.set(key, value)) return;
+    config_.save();
+    apply_config();
+    broadcast("CONFIG " + key + " " + std::to_string(config_.get(key)) + "\n");
+}
+
+void Server::send_config(int fd) {
+    std::ostringstream os;
+    for (const DaemonConfig::Key& k : DaemonConfig::keys())
+        os << "CONFIG " << k.name << ' ' << config_.get(k.name) << '\n';
+    const long long left = sleep_end_ms_ ? (sleep_end_ms_ - mono_ms()) / 1000 : 0;
+    os << "SLEEP " << (left > 0 ? left : 0) << '\n';
+    send_to(fd, os.str());
+}
+
+std::vector<int> Server::queue_indices(const std::string& kind, const std::string& name) const {
+    const auto& lib = player_.library();
+    if (kind == "playlist") {
+        for (Group& g : active_->playlists(lib))
+            if (g.name == name) return g.indices;
+        return {};
+    }
+    const GroupKind gk = kind == "artist" ? GroupKind::Artist
+                       : kind == "folder" ? GroupKind::Folder : GroupKind::Album;
+    for (Group& g : group_tracks(lib, gk))
+        if (g.name == name) return g.indices;
+    return {};
+}
+
+void Server::sync_upnext(bool force) {
+    const std::vector<int>& u = player_.upnext();
+    if (!force && u == last_upnext_) return;
+    last_upnext_ = u;
+    std::ostringstream os;
+    os << "UPNEXT";
+    for (int i : u) os << ' ' << i;
+    os << '\n';
+    broadcast(os.str());
+}
+
+void Server::send_search(int fd, const std::string& query) {
+    // Every word must appear (case-insensitive) in the title, artist or album.
+    auto lower = [](std::string s) {
+        for (char& c : s) c = (char)std::tolower((unsigned char)c);
+        return s;
+    };
+    std::vector<std::string> words;
+    {
+        std::istringstream is(lower(query));
+        std::string w;
+        while (is >> w) words.push_back(w);
+    }
+    std::ostringstream body;
+    int n = 0;
+    if (!words.empty()) {
+        const auto& lib = player_.library();
+        for (int i = 0; i < (int)lib.size() && n < 100; ++i) {
+            const std::string hay = lower(lib[i].title + ' ' + lib[i].artist + ' ' + lib[i].album);
+            bool all = true;
+            for (const std::string& w : words)
+                if (hay.find(w) == std::string::npos) { all = false; break; }
+            if (all) { body << "SEARCH " << i << '\n'; ++n; }
+        }
+    }
+    send_to(fd, "SEARCH_BEGIN " + std::to_string(n) + "\n" + body.str() + "SEARCH_END\n");
+}
+
+void Server::restore_session(bool startup) {
+    session_restored_ = true;
+    Session s;
+    const bool have = s.load();
+    if (!config_.get("resume_session") || !have) {
+        if (startup) player_.set_volume(config_.get("default_volume"));
+        return;
+    }
+    if (startup) {
+        player_.set_volume(s.volume);
+        if (config_.get("resume_modes")) {
+            player_.set_shuffle(s.shuffle != 0);
+            player_.set_repeat(s.repeat == 1 ? Player::Repeat::All
+                             : s.repeat == 2 ? Player::Repeat::One : Player::Repeat::Off);
+        }
+    }
+    if (s.source != active_->id()) return;   // the saved song belongs to another source
+
+    const auto& lib = player_.library();
+    int idx = -1;
+    for (int i = 0; i < (int)lib.size(); ++i)
+        if (lib[i].path == s.track) { idx = i; break; }
+    if (idx < 0) {
+        // A server's songs may not have loaded yet: try again once they have.
+        if (lib.empty()) pending_restore_ = true;
+        return;
+    }
+
+    if (s.queue_kind != "all") {
+        std::vector<int> q = queue_indices(s.queue_kind, s.queue_name);
+        if (std::find(q.begin(), q.end(), idx) != q.end()) {
+            player_.set_queue(q);
+            queue_kind_ = s.queue_kind;
+            queue_name_ = s.queue_name;
+        }
+    }
+    player_.cue(idx, config_.get("resume_position") ? s.pos_ms : 0, config_.get("autoplay") != 0);
+    for (const std::string& p : s.upnext)
+        for (int i = 0; i < (int)lib.size(); ++i)
+            if (lib[i].path == p) { player_.upnext_add(i); break; }
+    last_queue_ = player_.queue();
+}
+
+void Server::save_session() {
+    if (!session_restored_) return;   // don't overwrite the saved session before using it
+    const Track* t = player_.current();
+    if (!t) return;
+    const Player::Snapshot snap = player_.snapshot();
+    Session s;
+    s.track = t->path;
+    s.pos_ms = snap.pos_ms;
+    s.queue_kind = queue_kind_;
+    s.queue_name = queue_name_;
+    s.shuffle = snap.shuffle ? 1 : 0;
+    s.repeat = snap.repeat == Player::Repeat::All ? 1 : snap.repeat == Player::Repeat::One ? 2 : 0;
+    s.volume = snap.volume;
+    for (int i : player_.upnext())
+        if (i >= 0 && i < (int)player_.library().size()) s.upnext.push_back(player_.library()[i].path);
+    s.source = active_->id();
+    s.save();
+    last_session_save_ms_ = mono_ms();
+}
+
 void Server::save_folders() {
+    if (local_) local_->set_folders(folders_);
     const char* h = std::getenv("HOME");
     std::string cfg = std::string(h ? h : ".") + "/.config";
     ::mkdir(cfg.c_str(), 0755);
@@ -341,7 +607,7 @@ void Server::publish_web_state() {
        << ",\"title\":\"" << (t ? esc(t->title) : "") << "\""
        << ",\"artist\":\"" << (t ? esc(t->artist) : "") << "\""
        << ",\"album\":\"" << (t ? esc(t->album) : "") << "\"}";
-    web_shared_.publish_state(js.str(), proto::cover_path());
+    web_shared_.publish_state(js.str(), cover_file_);
 }
 
 void Server::drain_web_cmds() {
@@ -356,14 +622,10 @@ void Server::send_browse(int fd, const std::string& kind) {
     std::vector<int> counts;
 
     if (kind == "playlist") {
-        std::vector<std::string> pls = find_playlists(folders_);
-        for (const std::string& p : pls) {
-            std::vector<int> idx = resolve_playlist(p, player_.library());
-            if (idx.empty()) continue;
-            std::string name = std::filesystem::path(p).stem().string();
-            names.push_back(name);
-            counts.push_back((int)idx.size());
-            browse_groups_.push_back(std::move(idx));
+        for (Group& g : active_->playlists(player_.library())) {
+            names.push_back(g.name);
+            counts.push_back((int)g.indices.size());
+            browse_groups_.push_back(std::move(g.indices));
         }
     } else {
         GroupKind gk = kind == "artist" ? GroupKind::Artist
@@ -421,24 +683,18 @@ void Server::playlist_edit(const std::string& args, bool add) {
     const std::string name = args.substr(tab + 1);
     const auto& lib = player_.library();
     if (idx < 0 || idx >= (int)lib.size()) return;
-    const std::string path = playlist_path_for(folders_, name);
-    if (path.empty()) return;
-    if (add) playlist_append(path, lib[idx].path);
-    else     playlist_remove(path, lib[idx].path);
+    if (add) active_->pl_add(name, lib[idx]);
+    else     active_->pl_remove(name, lib[idx]);
 
-    // Keep an active queue of this playlist in step with the file.
-    const std::string stem = std::filesystem::path(path).stem().string();
-    if (queue_kind_ == "playlist" && queue_name_ == stem) {
-        player_.set_queue(resolve_playlist(path, lib));
+    // Keep an active queue of this playlist in step.
+    if (queue_kind_ == "playlist" && queue_name_ == name) {
+        player_.set_queue(queue_indices("playlist", name));
         sync_queue(true);
     }
 }
 
 void Server::playlist_delete(const std::string& name) {
-    const std::string path = playlist_path_for(folders_, name);
-    std::error_code ec;
-    if (path.empty() || !std::filesystem::exists(path, ec)) return;
-    std::filesystem::remove(path, ec);
+    if (!active_->pl_delete(name)) return;
     if (queue_kind_ == "playlist" && queue_name_ == name) {
         player_.set_queue({});
         sync_queue(true);
@@ -449,10 +705,17 @@ void Server::start_scan() {
     if (scan_running_.exchange(true)) return;  // already scanning
     if (scan_thread_.joinable()) scan_thread_.join();
     scan_ready_ = false;
-    const std::vector<std::string> dirs = folders_;
-    scan_thread_ = std::thread([this, dirs]() {
-        std::vector<Track> v = scan_folders(dirs);
-        { std::lock_guard<std::mutex> lk(scan_mutex_); scan_result_ = std::move(v); }
+    std::shared_ptr<Source> src = active_;
+    scan_source_ = src->id();
+    scan_thread_ = std::thread([this, src]() {
+        std::vector<Track> v;
+        std::string err;
+        const bool ok = src->load_library(v, err);
+        {
+            std::lock_guard<std::mutex> lk(scan_mutex_);
+            scan_result_ = std::move(v);
+            scan_error_ = ok ? "" : (err.empty() ? "could not load library" : err);
+        }
         scan_ready_ = true;
         if (wake_pipe_[1] != -1) { char c = 'x'; (void)!::write(wake_pipe_[1], &c, 1); }
     });
@@ -462,13 +725,22 @@ void Server::apply_scan_result() {
     if (!scan_ready_) return;
     if (scan_thread_.joinable()) scan_thread_.join();
     std::vector<Track> result;
-    { std::lock_guard<std::mutex> lk(scan_mutex_); result.swap(scan_result_); }
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lk(scan_mutex_);
+        result.swap(scan_result_);
+        err = scan_error_;
+    }
     scan_ready_ = false;
     scan_running_ = false;
 
+    if (scan_source_ != active_->id()) { start_scan(); return; }   // switched source meanwhile
+    if (!err.empty()) { broadcast("ERROR " + sanitize(err) + "\n"); return; }
     if (!library_differs(player_.library(), result)) return;  // nothing changed
     player_.set_library(std::move(result));
-    save_cache(proto::cache_path(), player_.library());
+    const std::string cf = active_->cache_file();
+    if (!cf.empty()) save_cache(cf, player_.library());
+    if (pending_restore_) { pending_restore_ = false; restore_session(false); }
     publish_web_tracks();
     for (int fd : clients_) send_tracks(fd);
     push_state(true);
@@ -498,6 +770,7 @@ void Server::run() {
             char buf[64];
             while (::read(wake_pipe_[0], buf, sizeof(buf)) > 0) {}
             apply_scan_result();
+            apply_cover_result();
         }
         if (jack_idx >= 0 && (pfds[jack_idx].revents & POLLIN)) on_jack();
         if (kbd_idx >= 0 && (pfds[kbd_idx].revents & POLLIN)) on_kbd();
@@ -507,7 +780,7 @@ void Server::run() {
         if (!jack_present_ && jack_edge_ms_ != 0 && mono_ms() - jack_edge_ms_ > 500) {
             jack_present_ = true;
             jack_edge_ms_ = 0;
-            player_.start_mic();
+            if (config_.get("headset_button")) player_.start_mic();
         }
         for (size_t i = client_start; i < pfds.size(); ++i) {
             if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))
@@ -516,15 +789,52 @@ void Server::run() {
 
         drain_web_cmds();        // apply any HTTP-originated playback commands
         player_.tick();
+        {
+            const std::string e = player_.take_error();
+            if (!e.empty()) broadcast("ERROR " + sanitize(e) + "\n");
+        }
         sync_queue(false);       // e.g. a pick outside the queue or a rescan cleared it
+        sync_upnext(false);
         push_state(false);
         publish_web_state();     // refresh the snapshot the HTTP thread serves
 
-        switch (player_.poll_button()) {  // headset button gestures
-            case 1: player_.toggle(); push_state(true); break;  // single = play/pause
-            case 2: player_.next();   push_state(true); break;  // double = next
-            case 3: player_.prev();   push_state(true); break;  // triple = previous
-            default: break;
+        const int gesture = player_.poll_button();
+        if (config_.get("headset_button")) {
+            switch (gesture) {  // headset button gestures
+                case 1: player_.toggle(); push_state(true); break;  // single = play/pause
+                case 2: player_.next();   push_state(true); break;  // double = next
+                case 3: player_.prev();   push_state(true); break;  // triple = previous
+                default: break;
+            }
+        }
+
+        const long long now = mono_ms();
+        if (sleep_end_ms_ && now >= sleep_end_ms_) {   // sleep timer ran out
+            sleep_end_ms_ = 0;
+            player_.pause();
+            push_state(true);
+            broadcast("SLEEP 0\n");
+        }
+
+        // Save the session when the song or play state changes, and every 30 s.
+        {
+            const Player::Snapshot snap = player_.snapshot();
+
+            // Report a play to the server after half the song (or 4 minutes).
+            if (snap.index != scrobble_index_) { scrobble_index_ = snap.index; scrobbled_ = false; }
+            if (!scrobbled_ && snap.play == Player::Play::Playing && snap.dur_ms > 30000 &&
+                snap.pos_ms >= std::min(snap.dur_ms / 2, 240000L)) {
+                scrobbled_ = true;
+                const Track* t = player_.current();
+                if (t && config_.get("scrobble")) active_->scrobble(*t);
+            }
+            const std::string sig = std::to_string(snap.index) + ':' + std::to_string((int)snap.play) +
+                                    ':' + std::to_string(player_.upnext().size());
+            const bool playing = snap.play == Player::Play::Playing;
+            if (sig != last_session_sig_ || (playing && now - last_session_save_ms_ > 30000)) {
+                last_session_sig_ = sig;
+                save_session();
+            }
         }
 
         if (viz_enabled_ && !clients_.empty() &&
@@ -538,6 +848,7 @@ void Server::run() {
             broadcast(os.str());
         }
     }
+    save_session();   // exiting (SIGTERM / SIGINT): remember where we were
 }
 
 void Server::accept_client() {
@@ -550,6 +861,9 @@ void Server::accept_client() {
         send_tracks(fd);
         send_folders(fd);
         send_queue(fd);
+        send_config(fd);
+        last_upnext_.clear(); sync_upnext(true);
+        send_sources(fd);
         send_to(fd, web_enabled_ && !web_url_.empty() ? "WEBURL " + web_url_ + "\n"
                     : web_enabled_ ? std::string("WEBURL on\n") : std::string("WEBURL off\n"));
         push_state(true);
@@ -619,7 +933,66 @@ void Server::handle_line(int fd, const std::string& line) {
     else if (cmd == "FOLDERS")  { send_folders(fd); return; }
     else if (cmd == "ADDFOLDER"){ if (line.size() > 10) add_folder(line.substr(10)); return; }
     else if (cmd == "DELFOLDER"){ if (line.size() > 10) del_folder(line.substr(10)); return; }
-    else if (cmd == "HELLO")    { send_tracks(fd); send_folders(fd); send_queue(fd); }
+    else if (cmd == "HELLO")    { send_tracks(fd); send_folders(fd); send_queue(fd); send_config(fd); sync_upnext(true); send_sources(fd); }
+    else if (cmd == "SOURCES")  { send_sources(fd); return; }
+    else if (cmd == "SRVADD")   { add_server(fd, line.size() > 7 ? line.substr(7) : ""); return; }
+    else if (cmd == "SRVREMOVE"){ std::string id; is >> id; remove_server(id); return; }
+    else if (cmd == "SRVTEST")  {
+        std::string id, err; is >> id;
+        for (const auto& s : servers_)
+            if (s->id() == id) {
+                send_to(fd, s->ping(err) ? "SRVRESULT ok " + id + "\n" : "SRVRESULT error " + sanitize(err) + "\n");
+                return;
+            }
+        send_to(fd, "SRVRESULT error unknown server\n");
+        return;
+    }
+    else if (cmd == "SOURCE")   { std::string op, id; is >> op >> id; if (op == "use") use_source(id); return; }
+    else if (cmd == "STATION")  {
+        std::string op; is >> op;
+        std::vector<Station> st = radio_->stations();
+        if (op == "add") {
+            const size_t sp = line.find(' ', 8);   // after "STATION add"
+            const std::string rest = sp == std::string::npos ? "" : line.substr(sp + 1);
+            const size_t tab = rest.find('\t');
+            if (tab == std::string::npos) return;
+            Station s{rest.substr(0, tab), rest.substr(tab + 1)};
+            if (s.name.empty() || (s.url.rfind("http://", 0) != 0 && s.url.rfind("https://", 0) != 0)) {
+                send_to(fd, "ERROR Station address must start with http:// or https://\n");
+                return;
+            }
+            st.push_back(std::move(s));
+        } else if (op == "remove") {
+            int i = -1; is >> i;
+            if (i < 0 || i >= (int)st.size()) return;
+            st.erase(st.begin() + i);
+        } else {
+            return;
+        }
+        radio_->set_stations(std::move(st));
+        save_stations();
+        return;
+    }
+    else if (cmd == "SEARCH")   { send_search(fd, line.size() > 7 ? line.substr(7) : ""); return; }
+    else if (cmd == "UPNEXT")   {
+        std::string op; is >> op;
+        int a = -1, b = -1; is >> a >> b;
+        if      (op == "add")    player_.upnext_add(a);
+        else if (op == "next")   player_.upnext_play_next(a);
+        else if (op == "remove") player_.upnext_remove(a);
+        else if (op == "move")   player_.upnext_move(a, b);
+        else if (op == "jump")   player_.upnext_jump(a);
+        else if (op == "clear")  player_.upnext_clear();
+        sync_upnext(false);
+    }
+    else if (cmd == "CONFIG")   { send_config(fd); return; }
+    else if (cmd == "SET")      { std::string k; int v; if (is >> k >> v) set_config(k, v); return; }
+    else if (cmd == "SLEEP")    {
+        int minutes = 0; is >> minutes;
+        sleep_end_ms_ = minutes > 0 ? mono_ms() + (long long)minutes * 60000 : 0;
+        broadcast("SLEEP " + std::to_string(minutes > 0 ? minutes * 60 : 0) + "\n");
+        return;
+    }
     push_state(true);
 }
 
@@ -645,27 +1018,88 @@ void Server::push_state(bool force) {
     std::ostringstream os;
     os << "STATE " << play_str(s.play) << ' ' << s.index << ' ' << s.count << ' '
        << s.pos_ms << ' ' << s.dur_ms << ' ' << s.volume << ' ' << (s.muted ? 1 : 0)
-       << ' ' << repeat_str(s.repeat) << ' ' << (s.shuffle ? 1 : 0) << '\n';
+       << ' ' << repeat_str(s.repeat) << ' ' << (s.shuffle ? 1 : 0)
+       << ' ' << (s.buffering ? 1 : 0) << '\n';
     std::string state = os.str();
+
+    // Song info. For radio the station's "now playing" title replaces it.
+    const Track* t = player_.current();
+    std::string meta = "META \t\t\n";
+    if (t) {
+        if (!s.stream_title.empty())
+            meta = "META " + sanitize(s.stream_title) + '\t' + sanitize(t->title) + "\tInternet radio\n";
+        else
+            meta = "META " + sanitize(t->title) + '\t' + sanitize(t->artist) + '\t'
+                   + sanitize(t->album) + '\n';
+    }
+    if (force || meta != last_meta_) { last_meta_ = meta; broadcast(meta); }
 
     if (!force && state == last_state_) return;
     last_state_ = state;
     broadcast(state);
 
-    if (s.index != last_index_ || force) {
+    if (s.index != last_index_) {
         last_index_ = s.index;
-        const Track* t = player_.current();
-        std::string meta = "META \t\t\n";
-        if (t) {
-            meta = "META " + sanitize(t->title) + '\t' + sanitize(t->artist) + '\t'
-                   + sanitize(t->album) + '\n';
-        }
-        broadcast(meta);
-
-        const std::string cover = proto::cover_path();
-        const bool has = t ? extract_cover(t->path, cover) : false;
-        broadcast(has ? ("ART " + cover + "\n") : std::string("ART\n"));
+        update_cover(t);
+    } else if (force) {
+        broadcast(last_art_);   // e.g. a new client: repeat the current cover, don't refetch
     }
+}
+
+void Server::announce_art(const std::string& line) {
+    last_art_ = line;
+    broadcast(line);
+}
+
+void Server::update_cover(const Track* t) {
+    const unsigned gen = ++cover_gen_;
+    if (!t) { announce_art("ART\n"); return; }
+    const std::string file = proto::cover_path() + "-" + std::to_string(++cover_seq_);
+    if (!active_->cover_is_remote()) {
+        if (active_->fetch_cover(*t, file)) {
+            if (!cover_file_.empty()) std::remove(cover_file_.c_str());
+            cover_file_ = file;
+            announce_art("ART " + file + "\n");
+        } else {
+            std::remove(file.c_str());
+            announce_art("ART\n");
+        }
+        return;
+    }
+    // Server cover: show none until the download finishes, then announce it.
+    announce_art("ART\n");
+    std::shared_ptr<Source> src = active_;
+    const Track copy = *t;
+    std::thread([this, src, copy, file, gen]() {
+        const bool ok = src->fetch_cover(copy, file);
+        if (gen != cover_gen_.load()) { std::remove(file.c_str()); return; }   // song changed meanwhile
+        {
+            std::lock_guard<std::mutex> lk(cover_mu_);
+            cover_done_ = true;
+            cover_done_gen_ = gen;
+            cover_done_ok_ = ok;
+            cover_done_file_ = file;
+        }
+        if (wake_pipe_[1] != -1) { char c = 'c'; (void)!::write(wake_pipe_[1], &c, 1); }
+    }).detach();
+}
+
+void Server::apply_cover_result() {
+    bool ok;
+    unsigned gen;
+    std::string file;
+    {
+        std::lock_guard<std::mutex> lk(cover_mu_);
+        if (!cover_done_) return;
+        cover_done_ = false;
+        ok = cover_done_ok_;
+        gen = cover_done_gen_;
+        file = cover_done_file_;
+    }
+    if (gen != cover_gen_.load() || !ok) { std::remove(file.c_str()); return; }   // stale or missing
+    if (!cover_file_.empty()) std::remove(cover_file_.c_str());
+    cover_file_ = file;
+    announce_art("ART " + file + "\n");
 }
 
 void Server::send_tracks(int fd) {

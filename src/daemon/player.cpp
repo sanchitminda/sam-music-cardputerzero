@@ -1,4 +1,5 @@
 #include "daemon/player.hpp"
+#include "daemon/net_stream.hpp"
 
 #ifdef HAVE_FFMPEG
 #include "daemon/ma_ffmpeg.h"
@@ -9,10 +10,27 @@
 #include <complex>
 #include <numeric>
 #include <random>
+#include <thread>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+// A connect running on a helper thread. The main thread picks up `ns` once
+// `done`; if the job was cancelled first, the helper closes the stream itself.
+struct Player::LoadJob {
+    std::mutex mu;
+    bool done = false;
+    bool cancelled = false;
+    NetStream* ns = nullptr;
+    std::string err;
+};
+
+namespace {
+bool is_url(const std::string& s) {
+    return s.rfind("http://", 0) == 0 || s.rfind("https://", 0) == 0;
+}
+}  // namespace
 
 bool Player::init() {
     // noDevice engine: we own a ma_device and pull mixed frames ourselves, which
@@ -190,6 +208,7 @@ void Player::set_library(std::vector<Track> tracks) {
     const std::string prev_path = (index_ >= 0 && index_ < (int)lib_.size()) ? lib_[index_].path : "";
     lib_ = std::move(tracks);
     queue_.clear();            // indices are no longer valid after a rescan
+    upnext_.clear();
     rebuild_order();
 
     // Keep playing the same file across a rescan if it still exists.
@@ -243,20 +262,94 @@ void Player::apply_engine_volume() {
 }
 
 void Player::unload() {
+    if (job_) {   // abandon a connect still in flight
+        NetStream* leftover = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(job_->mu);
+            job_->cancelled = true;
+            if (job_->done) { leftover = job_->ns; job_->ns = nullptr; }
+        }
+        if (leftover) net_close(leftover);
+        job_.reset();
+    }
+    loading_ = false;
+    pending_seek_ms_ = 0;
     if (sound_ready_) {
         ma_sound_uninit(&sound_);
         sound_ready_ = false;
     }
+    if (net_) { net_close(net_); net_ = nullptr; }
     if (decoder_ready_) {
         ma_decoder_uninit(&decoder_);
         decoder_ready_ = false;
     }
 }
 
-void Player::load_and_play(int index) {
+void Player::start_net_load(const std::string& url, bool start) {
+    auto job = std::make_shared<LoadJob>();
+    job_ = job;
+    loading_ = true;
+    play_ = start ? Play::Playing : Play::Paused;
+    const int buf = buffer_ms_;
+    std::thread([job, url, buf]() {
+        std::string err;
+        NetStream* ns = net_open(url, buf, err);
+        bool drop;
+        {
+            std::lock_guard<std::mutex> lk(job->mu);
+            drop = job->cancelled;
+            if (!drop) { job->ns = ns; job->err = err; }
+            job->done = true;
+        }
+        if (drop && ns) net_close(ns);
+    }).detach();
+}
+
+void Player::finish_net_load() {
+    if (!job_) return;
+    NetStream* ns = nullptr;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lk(job_->mu);
+        if (!job_->done) return;
+        ns = job_->ns;
+        job_->ns = nullptr;
+        err = job_->err;
+    }
+    job_.reset();
+    loading_ = false;
+
+    if (!ns || ma_sound_init_from_data_source(&engine_, net_source(ns), 0, nullptr, &sound_) != MA_SUCCESS) {
+        if (ns) net_close(ns);
+        error_ = err.empty() ? "stream failed" : err;
+        play_ = Play::Stopped;
+        if (++failures_ < 3) next();   // skip a dead track, but don't loop forever
+        return;
+    }
+    failures_ = 0;
+    net_ = ns;
+    sound_ready_ = true;
+    ended_handled_ = false;
+    if (pending_seek_ms_ > 0) { seek_abs(pending_seek_ms_ / 1000.0); pending_seek_ms_ = 0; }
+    apply_engine_volume();
+    if (play_ == Play::Playing) ma_sound_start(&sound_);
+}
+
+std::string Player::take_error() {
+    std::string e;
+    e.swap(error_);
+    return e;
+}
+
+void Player::load_and_play(int index, bool start) {
     if (index < 0 || index >= (int)lib_.size()) return;
     unload();
-    const char* path = lib_[index].path.c_str();
+    const std::string src = resolver_ ? resolver_(lib_[index]) : lib_[index].path;
+    index_ = index;
+    order_pos_ = order_pos_of(index);
+    ended_handled_ = false;
+    if (is_url(src)) { start_net_load(src, start); return; }
+    const char* path = src.c_str();
 
 #ifdef HAVE_FFMPEG
     // Decode through FFmpeg (universal formats) with miniaudio's built-in
@@ -298,12 +391,18 @@ void Player::load_and_play(int index) {
     }
 
     apply_engine_volume();
-    ma_sound_start(&sound_);
-    play_ = Play::Playing;
+    if (start) {
+        ma_sound_start(&sound_);
+        play_ = Play::Playing;
+    } else {
+        play_ = Play::Paused;
+    }
 }
 
 void Player::play() {
+    if (loading_) { play_ = Play::Playing; return; }   // starts once connected
     if (index_ < 0 && !lib_.empty()) { play_index(order_.empty() ? 0 : order_[0]); return; }
+    if (!sound_ready_ && index_ >= 0) { load_and_play(index_); return; }   // e.g. after a failed stream
     if (sound_ready_ && play_ != Play::Playing) {
         ma_sound_start(&sound_);
         play_ = Play::Playing;
@@ -311,6 +410,7 @@ void Player::play() {
 }
 
 void Player::pause() {
+    if (loading_) { if (play_ == Play::Playing) play_ = Play::Paused; return; }
     if (sound_ready_ && play_ == Play::Playing) {
         ma_sound_stop(&sound_);   // keeps the cursor in place
         play_ = Play::Paused;
@@ -331,6 +431,15 @@ void Player::stop() {
 }
 
 void Player::next() {
+    if (!upnext_.empty()) {
+        // Play the next queued song without losing our place in the context.
+        const int idx = upnext_.front();
+        upnext_.erase(upnext_.begin());
+        const int keep = order_pos_;
+        load_and_play(idx);
+        order_pos_ = keep;
+        return;
+    }
     if (order_.empty()) return;
     int pos = order_pos_ >= 0 ? order_pos_ : -1;
     pos += 1;
@@ -343,9 +452,9 @@ void Player::next() {
 
 void Player::prev() {
     if (order_.empty()) return;
-    // If we're more than 3s in, restart the current track instead of skipping back.
     float cur = 0.0f;
-    if (sound_ready_ && ma_sound_get_cursor_in_seconds(&sound_, &cur) == MA_SUCCESS && cur > 3.0f) {
+    if (prev_restart_s_ > 0 && sound_ready_ &&
+        ma_sound_get_cursor_in_seconds(&sound_, &cur) == MA_SUCCESS && cur > (float)prev_restart_s_) {
         ma_sound_seek_to_pcm_frame(&sound_, 0);
         if (play_ != Play::Playing) { ma_sound_start(&sound_); play_ = Play::Playing; }
         return;
@@ -373,6 +482,38 @@ void Player::set_queue(const std::vector<int>& indices) {
     rebuild_order();
 }
 
+void Player::cue(int i, long pos_ms, bool start) {
+    if (i < 0 || i >= (int)lib_.size()) return;
+    load_and_play(i, start);
+    if (pos_ms > 0) seek_abs(pos_ms / 1000.0);
+}
+
+void Player::upnext_add(int i) {
+    if (i >= 0 && i < (int)lib_.size()) upnext_.push_back(i);
+}
+
+void Player::upnext_play_next(int i) {
+    if (i >= 0 && i < (int)lib_.size()) upnext_.insert(upnext_.begin(), i);
+}
+
+void Player::upnext_remove(int pos) {
+    if (pos >= 0 && pos < (int)upnext_.size()) upnext_.erase(upnext_.begin() + pos);
+}
+
+void Player::upnext_move(int from, int to) {
+    const int n = (int)upnext_.size();
+    if (from < 0 || from >= n || to < 0 || to >= n || from == to) return;
+    const int v = upnext_[from];
+    upnext_.erase(upnext_.begin() + from);
+    upnext_.insert(upnext_.begin() + to, v);
+}
+
+void Player::upnext_jump(int pos) {
+    if (pos < 0 || pos >= (int)upnext_.size()) return;
+    upnext_.erase(upnext_.begin(), upnext_.begin() + pos);
+    next();
+}
+
 void Player::play_queue(const std::vector<int>& indices) {
     queue_.clear();
     for (int i : indices)
@@ -384,9 +525,14 @@ void Player::play_queue(const std::vector<int>& indices) {
 }
 
 void Player::seek_abs(double seconds) {
+    if (loading_) { pending_seek_ms_ = (long)(seconds * 1000.0); return; }
     if (!sound_ready_) return;
     if (seconds < 0) seconds = 0;
-    const ma_uint32 sr = ma_engine_get_sample_rate(&engine_);
+    // Frames are counted at the song's own sample rate (often 44.1 kHz), not the
+    // 48 kHz output rate.
+    ma_uint32 sr = 0;
+    ma_sound_get_data_format(&sound_, nullptr, nullptr, &sr, nullptr, 0);
+    if (sr == 0) sr = ma_engine_get_sample_rate(&engine_);
     ma_sound_seek_to_pcm_frame(&sound_, (ma_uint64)std::llround(seconds * (double)sr));
     ended_handled_ = false;
 }
@@ -420,6 +566,7 @@ void Player::set_shuffle(bool on) {
 }
 
 bool Player::tick() {
+    finish_net_load();
     if (!sound_ready_ || play_ != Play::Playing) return false;
     if (ma_sound_at_end(&sound_) && !ended_handled_) {
         ended_handled_ = true;
@@ -444,6 +591,9 @@ Player::Snapshot Player::snapshot() const {
     s.muted = muted_;
     s.repeat = repeat_;
     s.shuffle = shuffle_;
+    s.buffering = loading_ || net_buffering(net_);
+    if (net_) s.stream_title = net_title(net_);
+    if (loading_) s.pos_ms = pending_seek_ms_;
     if (sound_ready_) {
         float cur = 0.0f, len = 0.0f;
         ma_sound_get_cursor_in_seconds(const_cast<ma_sound*>(&sound_), &cur);

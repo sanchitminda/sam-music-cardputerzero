@@ -20,7 +20,8 @@ struct UiState {
     int menu_cursor = 0;
     int menu_scroll = 0;           // first visible menu row
 
-    bool settings_open = false;    // settings submenu
+    bool settings_open = false;    // settings pages (see ui/settings_pages.hpp)
+    int spage = 0;                 // which settings page
     int settings_cursor = 0;
     int settings_scroll = 0;
 
@@ -53,6 +54,30 @@ struct UiState {
     bool plname = false;           // new-playlist name entry
     std::string plname_text;
 
+    bool search = false;           // search screen
+    bool search_typing = true;     // typing the query (else moving through results)
+    std::string search_text;
+    int search_cursor = 0;
+    int search_scroll = 0;
+
+    bool queue = false;            // Up next screen
+    int queue_cursor = 0;
+    int queue_scroll = 0;
+
+    bool sources = false;          // music sources screen
+    int sources_cursor = 0;
+    int pending_remove = -1;       // server row armed for removal (press d twice)
+
+    // Add-server form (Navidrome / Subsonic).
+    bool srvform = false;
+    int srvform_cursor = 0;
+    int srvform_edit = -1;         // text field being typed into (-1 = none)
+    std::string sf_host, sf_port, sf_user, sf_pass, sf_name;
+    bool sf_jellyfin = false;      // server type: Navidrome/Subsonic or Jellyfin
+    bool sf_https = true, sf_insecure = false;
+    bool srvform_busy = false;     // waiting for the daemon to check the server
+    std::string srvform_status;
+
     std::string toast;             // short confirmation message
     uint32_t toast_ms = 0;
 
@@ -79,7 +104,6 @@ int library_visible_rows();
 int split_visible_rows();
 int menu_item_count();
 int browse_item_count();
-int settings_item_count();
 int menu_visible_rows();
 int help_line_count();
 int help_visible_rows();
@@ -88,6 +112,9 @@ int help_section_jump(int from, int dir);
 int folders_visible_rows();
 int browser_visible_rows();
 int group_visible_rows();
+int search_visible_rows();
+int queue_visible_rows();
+int srvform_row_count();
 
 void render(const RenderCtx& ctx);
 

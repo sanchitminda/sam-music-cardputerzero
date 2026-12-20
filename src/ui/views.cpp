@@ -1,6 +1,7 @@
 #include "ui/views.hpp"
 #include "ui/icons.hpp"
 #include "ui/qr_github.h"
+#include "ui/settings_pages.hpp"
 #include "ui/theme.hpp"
 
 #include <algorithm>
@@ -207,6 +208,14 @@ void draw_status(const RenderCtx& ctx) {
         icons::shuffle_sm(r, x - 6, 8, ACCENT);
         x -= 12 + 6;
     }
+    if (m.buffering) {   // network stream connecting or refilling: small spinner
+        const float a0 = (ctx.anim_ms % 900) / 900.0f * 6.2832f;
+        for (int k = 0; k < 6; ++k) {
+            const float a = a0 + k * 1.0472f;
+            Color c = ACCENT2; c.a = (uint8_t)(0xff - k * 0x26);
+            fill_circle(r, x - 7 + (int)(std::cos(a) * 4), 8 + (int)(std::sin(a) * 4), 1, c);
+        }
+    }
 }
 
 void draw_visualizer(Framebuffer& r, const std::vector<int>& b, int x, int y, int w, int h) {
@@ -269,8 +278,14 @@ void render_now_playing(const RenderCtx& ctx) {
 // "LIBRARY - 120 songs" or "ALBUM: Abbey Road - 17 songs".
 std::string list_header(const Model& m) {
     char n[32];
-    std::snprintf(n, sizeof(n), "%d songs", m.list_size());
-    if (m.queue.empty()) return std::string("LIBRARY  -  ") + n;
+    const SourceItem* src = m.active_source();
+    const bool radio = src && src->type == "radio";
+    std::snprintf(n, sizeof(n), radio ? "%d stations" : "%d songs", m.list_size());
+    if (m.queue.empty()) {
+        if (radio) return std::string("INTERNET RADIO  -  ") + n;
+        if (src && src->type != "local") return src->name + "  -  " + n;
+        return std::string("LIBRARY  -  ") + n;
+    }
     std::string kind = m.queue_kind;
     for (char& c : kind) c = (char)std::toupper((unsigned char)c);
     return kind + ": " + m.queue_name + "  -  " + n;
@@ -365,6 +380,17 @@ const char* kHelpLines[] = {
     "Playlists    play a playlist",
     "A green dot marks the active one.",
     "",
+    "#Search & Up next",
+    "/            search (or Menu > Search)",
+    "  type words from a title, artist",
+    "  or album, Enter goes to results",
+    "  Enter plays, q queues, a playlist",
+    "q            add song to Up next",
+    "Up next plays before the rest of",
+    "the album/playlist you're in.",
+    "Menu > Queue: Enter play now,",
+    "  Z/C move, d remove, Clear queue",
+    "",
     "#Playlists",
     "a            add song to a playlist",
     "             (or Menu > Add to playlist)",
@@ -376,16 +402,31 @@ const char* kHelpLines[] = {
     "  deletes the playlist",
     "Saved as .m3u in Music/Playlists",
     "",
+    "#Sources",
+    "Menu > Sources picks where music",
+    "comes from; Enter switches. The",
+    "active source is used next start.",
+    "This device   your music folders",
+    "Internet radio  live stations",
+    "Navidrome / Jellyfin  your server:",
+    "  + Add music server, then fill in",
+    "  the address, username, password",
+    "  (Shift for capitals / symbols)",
+    "On a server: t test, r sync,",
+    "  d twice removes it",
+    "The spinner at the top right means",
+    "a stream is buffering.",
+    "",
     "#Settings",
-    "Menu > Settings:",
-    "Layout       split or single screen",
-    "Album art    show cover art",
-    "Visualizer   live frequency bars",
-    "Appearance   colors, icons, disc",
-    "             style, animations",
+    "Menu > Settings has pages:",
+    "Playback     resume last song, position,",
+    "             shuffle/repeat, volume and",
+    "             seek steps, sleep timer,",
+    "             unplug + headset button",
+    "Display      layout, album art,",
+    "             visualizer, appearance",
+    "Library      folders, rescan",
     "Web streamer phone remote (below)",
-    "Library folders  add/remove folders",
-    "Rescan library   find new songs",
     "",
     "#Web streamer",
     "Turn on: Menu > Settings.",
@@ -554,13 +595,105 @@ void draw_list_panel(const RenderCtx& ctx, const char* title, const char* const*
 }
 
 void render_menu(const RenderCtx& ctx) {
-    static const char* labels[] = {"Browse library", "Add to playlist", "Settings",
-                                   "Help", "About", "Close"};
+    static const char* labels[] = {"Browse library", "Search", "Queue (Up next)", "Sources",
+                                   "Add to playlist", "Settings", "Help", "About", "Close"};
+    const Model& m = ctx.model;
     draw_list_panel(ctx, "Menu", labels, menu_item_count(), ctx.ui.menu_cursor,
                     ctx.ui.menu_scroll, [&](int i, int rxEdge, int y, int, bool sel) {
-        if (i == 0 || (i >= 2 && i <= 4))
+        if (i == 2 && !m.upnext.empty()) {   // how many songs are queued
+            draw_text(ctx.fb, ctx.fonts.small, std::to_string(m.upnext.size()), rxEdge - 12, y + 1,
+                      ACCENT, Align::Right);
+        }
+        if (i == 3) {                         // which source is active
+            const SourceItem* a = m.active_source();
+            if (a) draw_text(ctx.fb, ctx.fonts.small, fit_text(ctx.fonts.small, a->name, 80),
+                             rxEdge - 12, y + 1, ACCENT, Align::Right);
+        }
+        if (i <= 3 || (i >= 5 && i <= 7))
             draw_text(ctx.fb, ctx.fonts.list, ">", rxEdge, y, sel ? ACCENT : MUTED, Align::Right);
     });
+}
+
+void render_sources(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    const Model& m = ctx.model;
+    draw_text(r, f.small, "SOURCES", 10, 3, MUTED, Align::Left);
+    const int n = (int)m.sources.size();
+    int y = 20;
+    for (int i = 0; i <= n; ++i) {   // sources + "add server" row
+        const bool sel = i == ctx.ui.sources_cursor;
+        if (sel) fill_round_rect(r, 6, y - 2, SCREEN_W - 12, 20, 5, SURFACE2);
+        if (i == n) {
+            draw_text(r, f.list, "+ Add music server", 28, y, sel ? GOOD : ACCENT, Align::Left);
+            break;
+        }
+        const SourceItem& s = m.sources[i];
+        if (s.active) fill_circle(r, 16, y + 7, 4, GOOD);
+        draw_text(r, f.list, fit_text(f.list, s.name, 170), 28, y, sel ? TEXT : MUTED, Align::Left);
+        const char* kind = s.type == "local" ? "Local files" : s.type == "radio" ? "Radio"
+                         : s.type == "subsonic" ? "Navidrome" : s.type == "jellyfin" ? "Jellyfin"
+                         : s.type.c_str();
+        draw_text(r, f.small, kind, SCREEN_W - 14, y + 1, MUTED, Align::Right);
+        y += 21;
+    }
+    const bool server = ctx.ui.sources_cursor < n &&
+                        (m.sources[ctx.ui.sources_cursor].type == "subsonic" ||
+                         m.sources[ctx.ui.sources_cursor].type == "jellyfin");
+    draw_text(r, f.small, server ? "Enter use   t test   r sync   d d remove   Esc"
+                                 : "Enter use / add   Esc back",
+              SCREEN_W / 2, SCREEN_H - 14, MUTED, Align::Center);
+}
+
+void render_srvform(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    const UiState& u = ctx.ui;
+    draw_text(r, f.small, "ADD MUSIC SERVER", 10, 3, MUTED, Align::Left);
+
+    struct Row { const char* label; std::string value; const char* hint; int kind; };  // 0 text 1 toggle 2 action 3 choice
+    const std::string dots(u.sf_pass.size(), '*');
+    const Row rows[10] = {
+        {"Type", u.sf_jellyfin ? "Jellyfin" : "Navidrome / Subsonic", "", 3},
+        {"Address", u.sf_host, "music.example.com", 0},
+        {"HTTPS", "", "", 1},
+        {"Port", u.sf_port, "default", 0},
+        {"Username", u.sf_user, "", 0},
+        {"Password", dots, "", 0},
+        {"Name", u.sf_name, u.sf_jellyfin ? "Jellyfin" : "Navidrome", 0},
+        {"Self-signed cert", "", "", 1},
+        {u.srvform_busy ? "Connecting..." : "Connect", "", "", 2},
+        {"Cancel", "", "", 2},
+    };
+    const int rowh = 13;
+    int y = 16;
+    for (int i = 0; i < 10; ++i) {
+        const bool sel = i == u.srvform_cursor;
+        const bool editing = i == u.srvform_edit;
+        if (sel) fill_round_rect(r, 6, y - 1, SCREEN_W - 12, rowh, 3, editing ? SURFACE : SURFACE2);
+        if (editing) fill_rect(r, 6, y + rowh - 3, SCREEN_W - 12, 1, ACCENT);
+        const Row& row = rows[i];
+        const Color lc = row.kind == 2 ? (sel ? GOOD : ACCENT) : (sel ? TEXT : MUTED);
+        draw_text(r, f.small, row.label, 12, y - 1, lc, Align::Left);
+        if (row.kind == 0) {
+            const bool empty = row.value.empty();
+            std::string v = empty ? row.hint : row.value;
+            while (text_width(f.small, v) > 190 && v.size() > 1) v.erase(0, 1);   // keep the end visible
+            draw_text(r, f.small, v, 116, y - 1, empty ? MUTED : TEXT, Align::Left);
+            if (editing && (ctx.anim_ms / 500) % 2 == 0)
+                fill_rect(r, 117 + (empty ? 0 : text_width(f.small, v)), y, 2, rowh - 4, ACCENT);
+        } else if (row.kind == 1) {
+            draw_switch(r, SCREEN_W - 16, y + 5, i == 2 ? u.sf_https : u.sf_insecure);
+        } else if (row.kind == 3) {
+            draw_value_arrows(r, f.small, row.value, SCREEN_W - 14, y - 1, y + 5, sel);
+        }
+        y += rowh;
+    }
+    const std::string status = !u.srvform_status.empty() ? u.srvform_status
+        : u.srvform_edit >= 0 ? "type, Enter when done (Shift for capitals)"
+                              : "F/X move   Enter edit / toggle   Esc cancel";
+    draw_text(r, f.small, fit_text(f.small, status, SCREEN_W - 16), SCREEN_W / 2, SCREEN_H - 13,
+              u.srvform_status.empty() ? MUTED : ACCENT2, Align::Center);
 }
 
 void render_browse_menu(const RenderCtx& ctx) {
@@ -577,21 +710,24 @@ void render_browse_menu(const RenderCtx& ctx) {
 }
 
 void render_settings(const RenderCtx& ctx) {
-    static const char* labels[] = {"Layout", "Album art", "Visualizer", "Appearance",
-                                   "Web streamer", "Library folders", "Rescan library", "Back"};
-    const Settings* s = ctx.settings;
-    const char* layout_val = s && s->split_screen ? "Split" : "Single";
-    draw_list_panel(ctx, "Settings", labels, settings_item_count(), ctx.ui.settings_cursor,
+    const Settings& s = *ctx.settings;
+    const int page = ctx.ui.spage;
+    const int n = spage_count(page);
+    std::vector<SRow> rows;
+    std::vector<const char*> labels;
+    rows.reserve(n);
+    for (int i = 0; i < n; ++i) rows.push_back(spage_row(page, i, s, ctx.model));
+    for (const SRow& row : rows) labels.push_back(row.label.c_str());
+    draw_list_panel(ctx, spage_title(page), labels.data(), n, ctx.ui.settings_cursor,
                     ctx.ui.settings_scroll, [&](int i, int rxEdge, int y, int cy, bool sel) {
         Framebuffer& r = ctx.fb;
-        switch (i) {
-            case 0: draw_value_arrows(r, ctx.fonts.list, layout_val, rxEdge, y, cy, sel); break;
-            case 1: draw_switch(r, rxEdge, cy, s && s->show_art); break;
-            case 2: draw_switch(r, rxEdge, cy, s && s->visualizer); break;
-            case 4: draw_switch(r, rxEdge, cy, s && s->web_streamer); break;
-            case 3: case 5:
+        const SRow& row = rows[i];
+        switch (row.ctl) {
+            case SCtl::Toggle: draw_switch(r, rxEdge, cy, row.on); break;
+            case SCtl::Choice: draw_value_arrows(r, ctx.fonts.list, row.value, rxEdge, y, cy, sel); break;
+            case SCtl::Nav:
                 draw_text(r, ctx.fonts.list, ">", rxEdge, y, sel ? ACCENT : MUTED, Align::Right); break;
-            default: break;  // Rescan / Back: actions
+            default: break;
         }
     });
 }
@@ -693,12 +829,12 @@ void render_appearance(const RenderCtx& ctx) {
     draw_text(r, f.small, "Preview", 32, py - 16, MUTED, Align::Left);
     Color sw[5] = {BG, SURFACE, ACCENT, ACCENT2, TEXT};
     for (int i = 0; i < 5; ++i) fill_round_rect(r, 32 + i * 18, py, 14, 14, 3, sw[i]);
-    const int ix = 150, iy = py + 7;
+    const int ix = 146, iy = py + 7;
     icons::play(r, ix, iy, ACCENT);
-    icons::pause(r, ix + 26, iy, TEXT);
-    icons::next(r, ix + 52, iy, TEXT);
-    icons::shuffle(r, ix + 82, iy, ACCENT);
-    icons::menu(r, ix + 112, iy, TEXT);
+    icons::pause(r, ix + 30, iy, TEXT);
+    icons::next(r, ix + 60, iy, TEXT);
+    icons::shuffle(r, ix + 90, iy, ACCENT);
+    icons::menu(r, ix + 120, iy, TEXT);
 
     draw_text(r, f.small, "F/X move   Z/C or Enter change   Esc back",
               SCREEN_W / 2, SCREEN_H - 14, MUTED, Align::Center);
@@ -810,6 +946,112 @@ void render_plname(const RenderCtx& ctx) {
               SCREEN_W / 2, py + ph - 18, MUTED, Align::Center);
 }
 
+// One row of a song list: "title" in TEXT plus the artist dimmed after it.
+void draw_song_row(const RenderCtx& ctx, int idx, int y, int w, bool sel, bool playing) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    const Model& m = ctx.model;
+    if (sel) fill_round_rect(r, 6, y - 1, SCREEN_W - 12, 17, 4, SURFACE2);
+    if (idx < 0 || idx >= (int)m.tracks.size()) return;
+    const UiTrack& t = m.tracks[idx];
+    int x = 12;
+    if (playing) { fill_triangle(r, 12, y + 3, 12, y + 12, 18, y + 7, ACCENT); x = 22; }
+    const std::string title = fit_text(f.list, t.title, w - (x - 12));
+    draw_text(r, f.list, title, x, y, playing ? ACCENT : TEXT, Align::Left);
+    const int tw = text_width(f.list, title);
+    if (!t.artist.empty() && x + tw + 30 < w)
+        draw_text(r, f.small, fit_text(f.small, t.artist, w - (x + tw + 8)),
+                  x + tw + 8, y + 1, MUTED, Align::Left);
+}
+
+void render_search(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    const UiState& u = ctx.ui;
+    const Model& m = ctx.model;
+    draw_text(r, f.small, "SEARCH", 10, 3, MUTED, Align::Left);
+
+    // Query box.
+    const int bx = 8, by = 18, bw = SCREEN_W - 16, bh = 20;
+    fill_round_rect(r, bx, by, bw, bh, 4, u.search_typing ? SURFACE2 : SURFACE);
+    const bool empty = u.search_text.empty();
+    std::string vis = empty ? "Song, artist or album" : u.search_text;
+    while (text_width(f.list, vis) > bw - 16 && vis.size() > 1) vis.erase(0, 1);
+    draw_text(r, f.list, vis, bx + 6, by + 3, empty ? MUTED : TEXT, Align::Left);
+    if (u.search_typing && (ctx.anim_ms / 500) % 2 == 0) {
+        const int cx = bx + 6 + (empty ? 0 : text_width(f.list, vis)) + 1;
+        fill_rect(r, cx, by + 4, 2, bh - 8, ACCENT);
+    }
+
+    // Results.
+    const int rows = search_visible_rows(), total = (int)m.search.size();
+    int scroll = u.search_scroll;
+    if (scroll > total - rows) scroll = total - rows;
+    if (scroll < 0) scroll = 0;
+    int y = 44;
+    if (total == 0 && !empty)
+        draw_text(r, f.small, "No songs found", SCREEN_W / 2, 70, MUTED, Align::Center);
+    for (int i = 0; i < rows && scroll + i < total; ++i) {
+        const int pos = scroll + i;
+        draw_song_row(ctx, m.search[pos], y, SCREEN_W - 24,
+                      !u.search_typing && pos == u.search_cursor, m.search[pos] == m.index);
+        y += 18;
+    }
+    if (total > 0) {
+        char n[24];
+        std::snprintf(n, sizeof(n), "%d%s", total, total >= 100 ? "+" : "");
+        draw_text(r, f.small, n, SCREEN_W - 10, 3, MUTED, Align::Right);
+    }
+    draw_text(r, f.small,
+              u.search_typing ? "type   Enter to pick a result   Esc back"
+                              : "Enter play   q queue   a playlist   Esc edit",
+              SCREEN_W / 2, SCREEN_H - 14, MUTED, Align::Center);
+}
+
+void render_queue(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    const UiState& u = ctx.ui;
+    const Model& m = ctx.model;
+    draw_text(r, f.small, "QUEUE", 10, 3, MUTED, Align::Left);
+
+    // Now playing line.
+    std::string now = (m.index >= 0 && m.index < (int)m.tracks.size()) ? m.tracks[m.index].title : "-";
+    draw_text(r, f.small, "Now:", 10, 17, MUTED, Align::Left);
+    draw_text(r, f.small, fit_text(f.small, now, SCREEN_W - 50), 42, 17, ACCENT, Align::Left);
+
+    const int n = (int)m.upnext.size();
+    const int total = n > 0 ? n + 1 : 0;   // + "Clear queue"
+    if (n == 0) {
+        draw_text(r, f.list, "Up next is empty", SCREEN_W / 2, 62, MUTED, Align::Center);
+        draw_text(r, f.small, "Press q on a song to add it here", SCREEN_W / 2, 82, MUTED, Align::Center);
+    }
+    const int rows = queue_visible_rows();
+    int scroll = u.queue_scroll;
+    if (scroll > total - rows) scroll = total - rows;
+    if (scroll < 0) scroll = 0;
+    int y = 34;
+    for (int i = 0; i < rows && scroll + i < total; ++i) {
+        const int pos = scroll + i;
+        const bool sel = pos == u.queue_cursor;
+        if (pos < n) {
+            char num[8];
+            std::snprintf(num, sizeof(num), "%d", pos + 1);
+            draw_song_row(ctx, m.upnext[pos], y, SCREEN_W - 40, sel, false);
+            draw_text(r, f.mono, num, SCREEN_W - 12, y + 1, MUTED, Align::Right);
+        } else {
+            if (sel) fill_round_rect(r, 6, y - 1, SCREEN_W - 12, 17, 4, SURFACE2);
+            draw_text(r, f.list, "Clear queue", 12, y, sel ? ACCENT2 : MUTED, Align::Left);
+        }
+        y += 18;
+    }
+    const std::string then = m.queue.empty() ? std::string("Then: all songs")
+                                             : "Then: " + m.queue_kind + " " + m.queue_name;
+    draw_text(r, f.small, fit_text(f.small, then, SCREEN_W - 20), 10, SCREEN_H - 30, MUTED, Align::Left);
+    draw_text(r, f.small, "Enter play   Z/C move   d remove   Esc back",
+              SCREEN_W / 2, SCREEN_H - 14, MUTED, Align::Center);
+}
+
 void draw_toast(const RenderCtx& ctx) {
     const uint32_t dt = ctx.anim_ms - ctx.ui.toast_ms;
     if (ctx.ui.toast.empty() || dt > 1800) return;
@@ -880,9 +1122,8 @@ void render_browser(const RenderCtx& ctx) {
 
 int library_visible_rows() { return 6; }
 int split_visible_rows() { return 7; }
-int menu_item_count() { return 6; }
+int menu_item_count() { return 9; }
 int browse_item_count() { return 6; }
-int settings_item_count() { return 8; }
 int menu_visible_rows() { return 6; }
 int help_line_count() { return kHelpCount; }
 int help_visible_rows() { return 7; }
@@ -905,11 +1146,18 @@ int help_section_jump(int from, int dir) {
 int folders_visible_rows() { return 6; }
 int browser_visible_rows() { return 7; }
 int group_visible_rows() { return 7; }
+int search_visible_rows() { return 5; }
+int queue_visible_rows() { return 5; }
+int srvform_row_count() { return 10; }
 
 void render(const RenderCtx& ctx) {
     fill_rect(ctx.fb, 0, 0, SCREEN_W, SCREEN_H, BG);
     if (ctx.ui.browser) render_browser(ctx);
     else if (ctx.ui.plpick) render_plpick(ctx);
+    else if (ctx.ui.search) render_search(ctx);
+    else if (ctx.ui.queue) render_queue(ctx);
+    else if (ctx.ui.srvform) render_srvform(ctx);
+    else if (ctx.ui.sources) render_sources(ctx);
     else if (ctx.ui.grouplist) render_grouplist(ctx);
     else if (ctx.ui.appearance) render_appearance(ctx);
     else if (ctx.ui.folders) render_folders(ctx);

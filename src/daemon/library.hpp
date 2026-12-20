@@ -3,11 +3,13 @@
 #include <vector>
 
 struct Track {
-    std::string path;
+    std::string path;     // local file path, or a stream URL (radio)
     std::string title;
     std::string artist;
     std::string album;
     long duration_ms = 0; // 0 = unknown until played/probed
+    std::string id;       // server song id ("" for local files)
+    std::string art;      // server cover-art id ("" = none / embedded)
 };
 
 // Recursively scan `dir` for audio files, sorted by path.

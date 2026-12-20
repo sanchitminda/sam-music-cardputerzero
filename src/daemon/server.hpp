@@ -1,5 +1,7 @@
 #pragma once
+#include "daemon/config.hpp"
 #include "daemon/player.hpp"
+#include "daemon/source.hpp"
 #include "daemon/webserver.hpp"
 
 #include <atomic>
@@ -57,6 +59,27 @@ private:
     void playlist_edit(const std::string& args, bool add);  // PLADD / PLREM
     void playlist_delete(const std::string& name);
 
+    void send_config(int fd);                 // CONFIG lines (+ SLEEP state)
+    void apply_config();                      // push settings into the player
+    void set_config(const std::string& key, int value);
+    void restore_session(bool startup = true);  // startup also restores volume/shuffle/repeat
+    void save_session();
+    std::vector<int> queue_indices(const std::string& kind, const std::string& name) const;
+    void sync_upnext(bool force);             // broadcast UPNEXT when it changes
+    void send_search(int fd, const std::string& query);
+
+    // Sources (local library, internet radio, servers).
+    std::shared_ptr<Source> find_source(const std::string& id) const;
+    void load_active_library();               // cache (or a quick load) for the active source
+    void use_source(const std::string& id);
+    void send_sources(int fd);
+    void save_stations();
+    void add_server(int fd, const std::string& args);   // SRVADD
+    void remove_server(const std::string& id);
+    void update_cover(const Track* t);       // fetch + announce the current song's cover
+    void apply_cover_result();               // main thread: a background cover download finished
+    void announce_art(const std::string& line);
+
     std::string music_dir_;
     std::vector<std::string> folders_;   // library roots to scan
     std::vector<std::vector<int>> browse_groups_;  // indices per group from last BROWSE
@@ -65,6 +88,7 @@ private:
     std::string queue_kind_ = "all";               // what the active queue is
     std::string queue_name_;
     std::vector<int> last_queue_;                  // last broadcast queue
+    std::vector<int> last_upnext_;                 // last broadcast Up next
     int listen_fd_ = -1;
     std::string socket_path_;
 
@@ -80,6 +104,33 @@ private:
     long long jack_edge_ms_ = 0; // time of last (unconfirmed) insert edge
     bool jack_present_ = false;  // debounced "headphones inserted" state
 
+    DaemonConfig config_;
+    SourcesFile store_;
+    std::shared_ptr<LocalSource> local_;
+    std::shared_ptr<RadioSource> radio_;
+    std::vector<std::shared_ptr<Source>> servers_;   // Navidrome / Jellyfin
+    std::shared_ptr<Source> active_;
+    std::string last_meta_;          // last META line sent (radio titles change mid-stream)
+    bool pending_restore_ = false;   // resume once a server's song list has loaded
+    int scrobble_index_ = -2;        // song being timed for a play report
+    bool scrobbled_ = false;
+
+    // Cover art: a fresh file per song (so the UI always reloads), downloaded in
+    // the background for servers.
+    std::string cover_file_;
+    std::string last_art_ = "ART\n"; // last ART line, repeated to new clients
+    unsigned cover_seq_ = 0;
+    std::atomic<unsigned> cover_gen_{0};
+    std::mutex cover_mu_;
+    bool cover_done_ = false;        // guarded by cover_mu_
+    unsigned cover_done_gen_ = 0;
+    bool cover_done_ok_ = false;
+    std::string cover_done_file_;
+    bool session_restored_ = false;
+    long long last_session_save_ms_ = 0;
+    std::string last_session_sig_;   // track + play state at the last save
+    long long sleep_end_ms_ = 0;     // sleep timer deadline (0 = off)
+
     // Web streamer / NAS (HTTP) — runs on its own thread when enabled.
     WebShared web_shared_;
     std::unique_ptr<WebServer> web_;
@@ -90,6 +141,8 @@ private:
     std::thread scan_thread_;
     std::mutex scan_mutex_;
     std::vector<Track> scan_result_;
+    std::string scan_source_;          // which source the running scan is for
+    std::string scan_error_;
     std::atomic<bool> scan_ready_{false};
     std::atomic<bool> scan_running_{false};
     int wake_pipe_[2] = {-1, -1};

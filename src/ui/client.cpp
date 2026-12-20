@@ -2,6 +2,7 @@
 #include "protocol.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -118,6 +119,8 @@ void Client::apply_line(const std::string& line, Model& model) {
             model.muted = mute != 0;
             model.repeat = repeat == "all" ? 1 : repeat == "one" ? 2 : 0;
             model.shuffle = shuffle != 0;
+            int buffering = 0;
+            model.buffering = (is >> buffering) && buffering != 0;   // added in v2
             model.connected = true;
         }
     } else if (verb == "META") {
@@ -130,6 +133,55 @@ void Client::apply_line(const std::string& line, Model& model) {
     } else if (verb == "WEBURL") {
         // "off" = disabled; "on" = enabled but IP unknown; otherwise a URL.
         model.web_url = (rest == "off") ? "" : rest;
+    } else if (verb == "CONFIG") {
+        std::istringstream is(rest);
+        std::string key;
+        int v;
+        if (is >> key >> v) model.config[key] = v;
+    } else if (verb == "SLEEP") {
+        const long secs = std::strtol(rest.c_str(), nullptr, 10);
+        const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        model.sleep_deadline_ms = secs > 0 ? now + secs * 1000LL : 0;
+    } else if (verb == "ERROR") {
+        model.last_error = rest;
+        ++model.error_seq;
+    } else if (verb == "SRVRESULT") {
+        const size_t sp2 = rest.find(' ');
+        model.srv_ok = rest.substr(0, sp2) == "ok";
+        model.srv_msg = sp2 == std::string::npos ? "" : rest.substr(sp2 + 1);
+        ++model.srv_seq;
+    } else if (verb == "SOURCES_BEGIN") {
+        receiving_sources_ = true;
+        pending_sources_.clear();
+    } else if (verb == "SOURCE") {
+        if (receiving_sources_) {
+            auto p = split_tabs(rest);   // id, type, name, active
+            SourceItem s;
+            s.id = p.size() > 0 ? p[0] : "";
+            s.type = p.size() > 1 ? p[1] : "";
+            s.name = p.size() > 2 ? p[2] : "";
+            s.active = p.size() > 3 && p[3] == "1";
+            pending_sources_.push_back(std::move(s));
+        }
+    } else if (verb == "SOURCES_END") {
+        receiving_sources_ = false;
+        model.sources = std::move(pending_sources_);
+        pending_sources_.clear();
+    } else if (verb == "UPNEXT") {
+        model.upnext.clear();
+        std::istringstream is(rest);
+        int v;
+        while (is >> v) model.upnext.push_back(v);
+    } else if (verb == "SEARCH_BEGIN") {
+        receiving_search_ = true;
+        pending_search_.clear();
+    } else if (verb == "SEARCH") {
+        if (receiving_search_) pending_search_.push_back((int)std::strtol(rest.c_str(), nullptr, 10));
+    } else if (verb == "SEARCH_END") {
+        receiving_search_ = false;
+        model.search = std::move(pending_search_);
+        pending_search_.clear();
     } else if (verb == "QUEUE") {
         auto p = split_tabs(rest);   // kind, name, "i i i"
         model.queue_kind = p.size() > 0 && !p[0].empty() ? p[0] : "all";

@@ -20,9 +20,13 @@ pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
 # Optional: real audio tags (title/artist/album). Falls back to filename if absent.
 pkg_check_modules(TAGLIB IMPORTED_TARGET taglib)
 
-# Optional: FFmpeg for universal format support (AAC/M4A, Opus, Vorbis, WMA, ...).
-# Without it the daemon still handles WAV/MP3/FLAC via miniaudio's built-in decoders.
-pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libavutil libswresample)
+# FFmpeg decodes every format (AAC/M4A, Opus, Vorbis, WMA, ...) and plays network
+# streams (servers, internet radio), so it is required.
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample)
+
+# cJSON reads/writes the sources file and server API replies; libcurl talks to servers.
+pkg_check_modules(CJSON REQUIRED IMPORTED_TARGET libcjson)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 
 set(MINIAUDIO_HEADER "${CMAKE_SOURCE_DIR}/third_party/miniaudio.h")
 if(NOT EXISTS "${MINIAUDIO_HEADER}")
@@ -36,17 +40,23 @@ set(MUSICD_SRC
   src/daemon/library.cpp
   src/daemon/player.cpp
   src/daemon/server.cpp
+  src/daemon/config.cpp
+  src/daemon/source.cpp
+  src/daemon/source_subsonic.cpp
+  src/daemon/source_jellyfin.cpp
+  src/daemon/http.cpp
+  src/daemon/net_stream.cpp
   src/daemon/webserver.cpp
+  src/daemon/ma_ffmpeg.cpp
   src/daemon/miniaudio_impl.c
 )
-if(FFMPEG_FOUND)
-  list(APPEND MUSICD_SRC src/daemon/ma_ffmpeg.cpp)
-endif()
 add_executable(cardputer-musicd ${MUSICD_SRC})
 set_target_properties(cardputer-musicd PROPERTIES OUTPUT_NAME sam-musicd)
 target_include_directories(cardputer-musicd PRIVATE
   ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
-target_link_libraries(cardputer-musicd PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
+target_link_libraries(cardputer-musicd PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m
+  PkgConfig::FFMPEG PkgConfig::CJSON PkgConfig::CURL)
+target_compile_definitions(cardputer-musicd PRIVATE HAVE_FFMPEG=1)
 
 # miniaudio is one huge translation unit. On low-RAM devices (e.g. the CM0 with
 # ~350MB) compiling it at -O2 can invoke the OOM killer. Build it at -O1 and make
@@ -57,10 +67,6 @@ set_source_files_properties(src/daemon/miniaudio_impl.c PROPERTIES
 if(TAGLIB_FOUND)
   target_compile_definitions(cardputer-musicd PRIVATE HAVE_TAGLIB=1)
   target_link_libraries(cardputer-musicd PRIVATE PkgConfig::TAGLIB)
-endif()
-if(FFMPEG_FOUND)
-  target_compile_definitions(cardputer-musicd PRIVATE HAVE_FFMPEG=1)
-  target_link_libraries(cardputer-musicd PRIVATE PkgConfig::FFMPEG)
 endif()
 
 # ---- music : framebuffer UI client --------------------------------------
@@ -75,6 +81,7 @@ add_executable(cardputer-music
   src/ui/centerpiece.cpp
   src/ui/art.cpp
   src/ui/settings.cpp
+  src/ui/settings_pages.cpp
   src/ui/theme.cpp
   src/ui/stb_impl.cpp
 )
