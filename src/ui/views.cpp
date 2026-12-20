@@ -1,7 +1,11 @@
 #include "ui/views.hpp"
+#include "ui/icons.hpp"
+#include "ui/qr_github.h"
 #include "ui/theme.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -20,48 +24,94 @@ std::string fmt_time(long ms) {
     return b;
 }
 
-// ---- icons (drawn centered in a ~22px box) ------------------------------
-void icon_play(Framebuffer& r, int cx, int cy, Color c) {
-    fill_triangle(r, cx - 6, cy - 8, cx - 6, cy + 8, cx + 8, cy, c);
-}
-void icon_pause(Framebuffer& r, int cx, int cy, Color c) {
-    fill_rect(r, cx - 6, cy - 8, 4, 16, c);
-    fill_rect(r, cx + 2, cy - 8, 4, 16, c);
-}
-void icon_next(Framebuffer& r, int cx, int cy, Color c) {
-    fill_triangle(r, cx - 8, cy - 7, cx - 8, cy + 7, cx + 1, cy, c);
-    fill_rect(r, cx + 3, cy - 7, 3, 14, c);
-}
-void icon_prev(Framebuffer& r, int cx, int cy, Color c) {
-    fill_triangle(r, cx + 8, cy - 7, cx + 8, cy + 7, cx - 1, cy, c);
-    fill_rect(r, cx - 6, cy - 7, 3, 14, c);
-}
-void icon_list(Framebuffer& r, int cx, int cy, Color c) {
-    for (int i = -1; i <= 1; ++i)
-        fill_rect(r, cx - 8, cy + i * 6 - 1, 16, 2, c);
-}
-void icon_repeat(Framebuffer& r, FontFace* f, int cx, int cy, Color c, int mode) {
-    fill_circle(r, cx, cy, 8, c);
-    fill_circle(r, cx, cy, 5, BG);
-    fill_triangle(r, cx + 4, cy - 10, cx + 10, cy - 6, cx + 4, cy - 2, c);
-    if (mode == 2 && f) draw_text(r, f, "1", cx, cy - 7, c, Align::Center);
-}
-void icon_shuffle(Framebuffer& r, int cx, int cy, Color c) {
-    draw_line(r, cx - 8, cy - 5, cx + 8, cy + 5, c);
-    draw_line(r, cx - 8, cy + 5, cx + 8, cy - 5, c);
-    fill_triangle(r, cx + 4, cy - 8, cx + 9, cy - 5, cx + 4, cy - 2, c);
-    fill_triangle(r, cx + 4, cy + 8, cx + 9, cy + 5, cx + 4, cy + 2, c);
-}
-void icon_menu(Framebuffer& r, int cx, int cy, Color c) {
-    fill_circle(r, cx, cy, 7, c);
-    fill_circle(r, cx, cy, 3, BG);
-    fill_rect(r, cx - 1, cy - 11, 2, 4, c);
-    fill_rect(r, cx - 1, cy + 7, 2, 4, c);
-    fill_rect(r, cx - 11, cy - 1, 4, 2, c);
-    fill_rect(r, cx + 7, cy - 1, 4, 2, c);
+// Left-aligned text that character-scrolls when it is wider than `w` (safe:
+// always stays within [x, x+w], no pixel clipping needed).
+void draw_marquee(const RenderCtx& ctx, FontFace* f, const std::string& s,
+                  int x, int y, int w, Color col) {
+    if (text_width(f, s) <= w || s.empty()) {
+        draw_text(ctx.fb, f, fit_text(f, s, w), x, y, col, Align::Left);
+        return;
+    }
+    const int n = (int)s.size();
+    int start = 0;
+    if (ctx.anim_level > 0) {
+        const uint32_t step = 350, hold = 1600;
+        const uint32_t cycle = ctx.anim_ms % (uint32_t)(n * step + hold * 2);
+        if (cycle > hold) start = (int)((cycle - hold) / step);
+        if (start > n - 1) start = n - 1;
+    }
+    draw_text(ctx.fb, f, fit_text(f, s.substr(start), w), x, y, col, Align::Left);
 }
 
+// ---- settings controls --------------------------------------------------
+// A pill on/off switch whose right edge sits at `rxEdge`, centred on `cy`.
+void draw_switch(Framebuffer& r, int rxEdge, int cy, bool on) {
+    const int w = 24, h = 12;
+    const int x = rxEdge - w, y = cy - h / 2;
+    fill_round_rect(r, x, y, w, h, h / 2, on ? ACCENT : SURFACE2);
+    const int kr = h / 2 - 1;
+    const int kx = on ? (x + w - kr - 2) : (x + kr + 2);
+    fill_circle(r, kx, cy, kr, on ? BG : MUTED);
+}
+
+void arrow_left(Framebuffer& r, int x, int cy, Color c) {
+    fill_triangle(r, x + 4, cy - 4, x + 4, cy + 4, x, cy, c);
+}
+void arrow_right(Framebuffer& r, int x, int cy, Color c) {
+    fill_triangle(r, x - 4, cy - 4, x - 4, cy + 4, x, cy, c);
+}
+
+// Value flanked by ‹ › arrows, right edge at `rxEdge`.
+void draw_value_arrows(Framebuffer& r, FontFace* f, const std::string& val,
+                       int rxEdge, int y, int cy, bool sel) {
+    const Color ac = sel ? ACCENT : MUTED;
+    arrow_right(r, rxEdge, cy, ac);
+    const int vx = rxEdge - 9;
+    draw_text(r, f, val, vx, y, ACCENT, Align::Right);
+    const int lx = vx - text_width(f, val) - 5;
+    arrow_left(r, lx - 4, cy, ac);
+}
+
+
+void draw_progress(const RenderCtx& ctx, int bx, int by, int bw, int bh) {
+    Framebuffer& r = ctx.fb;
+    const Model& m = ctx.model;
+    const bool playing = (m.play == Model::Play::Playing);
+    fill_round_rect(r, bx, by, bw, bh, bh / 2, TRACKBG);
+    double frac = m.dur_ms > 0 ? (double)m.pos_ms / (double)m.dur_ms : 0.0;
+    if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+    const int fw = (int)(bw * frac);
+    if (fw > 0) fill_round_rect(r, bx, by, fw, bh, bh / 2, ACCENT);
+
+    if (ctx.anim_level >= 2 && playing && fw > 6) {
+        const int sx = bx + (int)((ctx.anim_ms / 6) % (uint32_t)fw);
+        Color sh = ACCENT2; sh.a = 0x99;
+        fill_rect(r, sx, by, 3, bh, sh);
+    }
+    int pr = 5;
+    if (ctx.anim_level > 0 && playing) {
+        pr = 5 + (int)(1.5f * (1.0f + std::sin(ctx.anim_ms / 160.0f)));
+        Color glow = ACCENT; glow.a = 0x66;
+        fill_circle(r, bx + fw, by + bh / 2, pr + 3, glow);
+    }
+    fill_circle(r, bx + fw, by + bh / 2, pr, TEXT);
+}
+
+// ---- soft-key bar -------------------------------------------------------
 struct SoftKey { const char* kind; Color color; int repeat_mode; };
+
+void draw_key_icon(const RenderCtx& ctx, const std::string& kind, int cx, int cy,
+                   Color c, int rep) {
+    Framebuffer& r = ctx.fb;
+    if (kind == "play")         icons::play(r, cx, cy, c);
+    else if (kind == "pause")   icons::pause(r, cx, cy, c);
+    else if (kind == "next")    icons::next(r, cx, cy, c);
+    else if (kind == "prev")    icons::prev(r, cx, cy, c);
+    else if (kind == "list")    icons::list(r, cx, cy, c);
+    else if (kind == "repeat")  icons::repeat(r, ctx.fonts.small, cx, cy, c, rep);
+    else if (kind == "shuffle") icons::shuffle(r, cx, cy, c);
+    else if (kind == "menu")    icons::menu(r, cx, cy, c);
+}
 
 void draw_softbar(const RenderCtx& ctx, const SoftKey keys[5]) {
     Framebuffer& r = ctx.fb;
@@ -70,16 +120,20 @@ void draw_softbar(const RenderCtx& ctx, const SoftKey keys[5]) {
         const int cx = SOFTKEY_CX[i];
         const SoftKey& k = keys[i];
         if (!k.kind) continue;
-        const Color c = k.color;
         const std::string kind = k.kind;
-        if (kind == "play")       icon_play(r, cx, SOFTKEY_Y, c);
-        else if (kind == "pause") icon_pause(r, cx, SOFTKEY_Y, c);
-        else if (kind == "next")  icon_next(r, cx, SOFTKEY_Y, c);
-        else if (kind == "prev")  icon_prev(r, cx, SOFTKEY_Y, c);
-        else if (kind == "list")  icon_list(r, cx, SOFTKEY_Y, c);
-        else if (kind == "repeat")icon_repeat(r, ctx.fonts.small, cx, SOFTKEY_Y, c, k.repeat_mode);
-        else if (kind == "shuffle") icon_shuffle(r, cx, SOFTKEY_Y, c);
-        else if (kind == "menu")  icon_menu(r, cx, SOFTKEY_Y, c);
+
+        // Click animation: a brief accent flash + 1px lift when this key was pressed.
+        int lift = 0;
+        const uint32_t dt = ctx.anim_ms - ctx.ui.press_ms;
+        if (ctx.anim_level > 0 && ctx.ui.press_key == i && dt < 180) {
+            const float p = 1.0f - dt / 180.0f;   // 1 -> 0
+            Color hl = ACCENT; hl.a = (uint8_t)(0x66 * p);
+            fill_circle(r, cx, SOFTKEY_Y, 15, hl);
+            lift = (int)(2 * p);
+        }
+        const int cy = SOFTKEY_Y - lift;
+        draw_key_icon(ctx, kind, cx + 1, cy + 2, Color{0, 0, 0, 0x60}, k.repeat_mode);  // shadow
+        draw_key_icon(ctx, kind, cx, cy, k.color, k.repeat_mode);                        // icon
         fill_rect(r, cx - 1, 166, 2, 4, MUTED);  // tick pointing to the key
     }
 }
@@ -144,13 +198,15 @@ void draw_status(const RenderCtx& ctx) {
     draw_text(r, sf, vs, x, 3, m.muted ? ACCENT2 : MUTED, Align::Right);
     x -= text_width(sf, vs) + 10;
 
-    // Shuffle / repeat indicators as compact letters (no icon clutter).
+    // Shuffle / repeat shown as icons.
     if (m.repeat != 0) {
-        const char* rp = m.repeat == 2 ? "R1" : "R";
-        draw_text(r, sf, rp, x, 3, ACCENT, Align::Right);
-        x -= text_width(sf, rp) + 6;
+        icons::repeat_sm(r, sf, x - 6, 8, ACCENT, m.repeat);
+        x -= 12 + 6;
     }
-    if (m.shuffle) { draw_text(r, sf, "S", x, 3, ACCENT, Align::Right); x -= 10; }
+    if (m.shuffle) {
+        icons::shuffle_sm(r, x - 6, 8, ACCENT);
+        x -= 12 + 6;
+    }
 }
 
 void draw_visualizer(Framebuffer& r, const std::vector<int>& b, int x, int y, int w, int h) {
@@ -177,26 +233,14 @@ void render_now_playing(const RenderCtx& ctx) {
     draw_status(ctx);
 
     const int dcx = 44, dcy = 66;
-    const Cover* cov = ctx.cover;
-    if (ctx.settings && ctx.settings->show_art && cov && cov->w > 0) {
-        // Album art in a framed square where the disc would be.
-        const int box = 60;
-        const int bx = dcx - box / 2, by = dcy - box / 2;
-        fill_round_rect(r, bx - 2, by - 2, box + 4, box + 4, 6, SURFACE2);
-        blit565(r, cov->px.data(), cov->w, cov->h,
-                dcx - cov->w / 2, dcy - cov->h / 2);
-    } else {
-        fill_circle(r, dcx, dcy, 30, m.play == Model::Play::Playing ? ACCENT : SURFACE2);
-        fill_circle(r, dcx, dcy, 24, SURFACE);
-        fill_circle(r, dcx, dcy, 7, BG);
-    }
+    draw_centerpiece(ctx, dcx, dcy, 30);
 
     const int tx = 88;
     const int tw = SCREEN_W - tx - 12;
     const bool viz = ctx.settings && ctx.settings->visualizer && !m.viz.empty();
     if (m.index >= 0 && !m.title.empty()) {
-        draw_text(r, f.title, fit_text(f.title, m.title, tw), tx, 40, TEXT, Align::Left);
-        draw_text(r, f.subtitle, fit_text(f.subtitle, m.artist, tw), tx, 64, ACCENT, Align::Left);
+        draw_marquee(ctx, f.title, m.title, tx, 40, tw, TEXT);
+        draw_marquee(ctx, f.subtitle, m.artist, tx, 64, tw, ACCENT);
         // Bars sit to the right of the disc (replacing the album line) so nothing overlaps.
         if (viz) draw_visualizer(r, m.viz, tx, 84, tw, 22);
         else if (!m.album.empty())
@@ -207,13 +251,7 @@ void render_now_playing(const RenderCtx& ctx) {
     }
 
     const int bx = 14, by = 112, bw = SCREEN_W - 28, bh = 6;
-    fill_round_rect(r, bx, by, bw, bh, 3, TRACKBG);
-    double frac = m.dur_ms > 0 ? (double)m.pos_ms / (double)m.dur_ms : 0.0;
-    if (frac < 0) frac = 0; if (frac > 1) frac = 1;
-    const int fw = (int)(bw * frac);
-    if (fw > 0) fill_round_rect(r, bx, by, fw, bh, 3, ACCENT);
-    fill_circle(r, bx + fw, by + bh / 2, 5, TEXT);
-
+    draw_progress(ctx, bx, by, bw, bh);
     draw_text(r, f.mono, fmt_time(m.pos_ms), bx, by + 10, MUTED, Align::Left);
     draw_text(r, f.mono, fmt_time(m.dur_ms), bx + bw, by + 10, MUTED, Align::Right);
 
@@ -228,22 +266,32 @@ void render_now_playing(const RenderCtx& ctx) {
     draw_softbar(ctx, keys);
 }
 
+// "LIBRARY - 120 songs" or "ALBUM: Abbey Road - 17 songs".
+std::string list_header(const Model& m) {
+    char n[32];
+    std::snprintf(n, sizeof(n), "%d songs", m.list_size());
+    if (m.queue.empty()) return std::string("LIBRARY  -  ") + n;
+    std::string kind = m.queue_kind;
+    for (char& c : kind) c = (char)std::toupper((unsigned char)c);
+    return kind + ": " + m.queue_name + "  -  " + n;
+}
+
 void render_library(const RenderCtx& ctx) {
     Framebuffer& r = ctx.fb;
     const Model& m = ctx.model;
     const Fonts& f = ctx.fonts;
 
-    char hdr[48];
-    std::snprintf(hdr, sizeof(hdr), "LIBRARY  -  %d songs", m.count);
-    draw_text(r, f.small, hdr, 10, 3, MUTED, Align::Left);
+    draw_text(r, f.small, fit_text(f.small, list_header(m), 200), 10, 3, MUTED, Align::Left);
     draw_status(ctx);
 
+    const int total = m.list_size();
     const int top = 20, rowh = 19, rows = library_visible_rows();
     for (int i = 0; i < rows; ++i) {
-        const int idx = ctx.ui.scroll + i;
-        if (idx < 0 || idx >= (int)m.tracks.size()) break;
+        const int pos = ctx.ui.scroll + i;
+        const int idx = m.list_at(pos);
+        if (idx < 0) break;
         const int ry = top + i * rowh;
-        const bool sel = (idx == ctx.ui.selected);
+        const bool sel = (pos == ctx.ui.selected);
         const bool playing = (idx == m.index);
         if (sel) fill_round_rect(r, 6, ry, SCREEN_W - 12, rowh - 2, 4, SURFACE2);
 
@@ -261,10 +309,10 @@ void render_library(const RenderCtx& ctx) {
         draw_text(r, f.mono, dur, SCREEN_W - 12, ry + 4, MUTED, Align::Right);
     }
 
-    if (m.count > rows) {
+    if (total > rows) {
         const int track_h = rows * rowh;
-        const int th = std::max(12, track_h * rows / m.count);
-        const int ty = 20 + (track_h - th) * ctx.ui.scroll / std::max(1, m.count - rows);
+        const int th = std::max(12, track_h * rows / total);
+        const int ty = 20 + (track_h - th) * ctx.ui.scroll / std::max(1, total - rows);
         fill_round_rect(r, SCREEN_W - 4, 20, 2, track_h, 1, SURFACE2);
         fill_round_rect(r, SCREEN_W - 4, ty, 2, th, 1, ACCENT);
     }
@@ -281,89 +329,271 @@ void render_library(const RenderCtx& ctx) {
 }
 
 const char* kHelpLines[] = {
-    "Enter / 8   play selected song",
-    "Space / 5   play / pause",
-    "4 / 6       previous / next track",
-    "F / X       move up / down",
-    "Z / C       seek -5s / +5s",
-    "+ / -       volume up / down",
-    "fn+A        mute",
-    "r           repeat: off / all / one",
-    "s           shuffle on / off",
-    "7           play selected / library",
-    "8           open settings menu",
-    "i           show / hide this help",
-    "Esc         back, or exit the app",
+    "#Getting around",
+    "F / X        move up / down",
+    "Z / C        seek -5s / +5s in the player",
+    "Enter        play / choose",
+    "Esc          back one screen (exit app)",
+    "8            open the Menu",
+    "fn+H         open this Help",
+    "In Help: F/X scroll a line,",
+    "  Z/C or PgUp/PgDn jump a section",
     "",
-    "Tips:",
+    "#Playback",
+    "Space / 5    play / pause",
+    "fn+Q         play/pause from any app",
+    "4 / 6        previous / next song",
+    "+ / -        volume up / down",
+    "fn+A         mute / unmute",
+    "r            repeat: off, all, one",
+    "s            shuffle on / off",
     "Music keeps playing after you exit.",
-    "Split-screen shows the playlist and",
-    "now-playing side by side.",
-    "Turn the visualizer off in the menu",
-    "to save battery.",
-    "Cover art is read from each song's tags.",
     "",
-    "About:",
-    "SaM Music player",
-    "Developer: Sanchit Minda",
-    "sanchitminda@gmail.com",
-    "github.com/sanchitminda",
+    "#Song list",
+    "7            show the song list",
+    "             (split layout: play it)",
+    "F / X        move, Enter plays",
+    "The list shows only the songs of",
+    "what you picked in Browse library.",
+    "",
+    "#Browse library",
+    "Menu > Browse library, then:",
+    "All songs    whole library (default)",
+    "Albums       play one album",
+    "Artists      play one artist",
+    "Folders      play one folder",
+    "Playlists    play a playlist",
+    "A green dot marks the active one.",
+    "",
+    "#Playlists",
+    "a            add song to a playlist",
+    "             (or Menu > Add to playlist)",
+    "  pick one, or + New playlist:",
+    "  type a name, Enter saves",
+    "d            remove song from the",
+    "             playlist that's playing",
+    "In Browse > Playlists: d twice",
+    "  deletes the playlist",
+    "Saved as .m3u in Music/Playlists",
+    "",
+    "#Settings",
+    "Menu > Settings:",
+    "Layout       split or single screen",
+    "Album art    show cover art",
+    "Visualizer   live frequency bars",
+    "Appearance   colors, icons, disc",
+    "             style, animations",
+    "Web streamer phone remote (below)",
+    "Library folders  add/remove folders",
+    "Rescan library   find new songs",
+    "",
+    "#Web streamer",
+    "Turn on: Menu > Settings.",
+    "Open the address it shows on a",
+    "phone on the same Wi-Fi to stream",
+    "songs, control the player, and",
+    "upload music.",
+    "",
+    "#Headset",
+    "Unplugging pauses the music.",
+    "Headset button: press once to",
+    "play/pause, twice for next,",
+    "three times for previous.",
+    "",
+    "#Tips",
+    "Turn off animations and the",
+    "visualizer to save battery.",
+    "Credits: Menu > About.",
 };
 const int kHelpCount = (int)(sizeof(kHelpLines) / sizeof(kHelpLines[0]));
+
+bool help_is_heading(int i) { return kHelpLines[i][0] == '#'; }
+
+// Soft drop shadow behind a pop-up panel (alpha-blended, offset down-right).
+void panel_shadow(Framebuffer& r, int x, int y, int w, int h, int rad) {
+    Color s1 = {0, 0, 0, 0x22};
+    Color s2 = {0, 0, 0, 0x3a};
+    fill_round_rect(r, x - 2, y + 6, w + 6, h + 6, rad + 3, s1);
+    fill_round_rect(r, x + 4, y + 5, w, h, rad, s2);
+}
 
 void render_help(const RenderCtx& ctx) {
     Framebuffer& r = ctx.fb;
     const Fonts& f = ctx.fonts;
     fill_rect(r, 0, 0, SCREEN_W, SCREEN_H, {0x0a, 0x0c, 0x12, 0xf2});
+    panel_shadow(r, 10, 6, SCREEN_W - 20, SCREEN_H - 12, 8);
     fill_round_rect(r, 10, 6, SCREEN_W - 20, SCREEN_H - 12, 8, SURFACE);
-    draw_text(r, f.title, "Help", SCREEN_W / 2, 10, TEXT, Align::Center);
+    draw_text(r, f.title, "Help", 20, 9, TEXT, Align::Left);
 
     const int rows = help_visible_rows();
     int start = ctx.ui.help_scroll;
     if (start > kHelpCount - rows) start = kHelpCount - rows;
     if (start < 0) start = 0;
-    int y = 34;
+
+    // Current section ("Playlists 5/9") = last heading at or above the top row.
+    int sections = 0, cur = 0;
+    const char* cur_name = "";
+    for (int i = 0; i < kHelpCount; ++i) {
+        if (!help_is_heading(i)) continue;
+        ++sections;
+        if (i <= start || cur == 0) { cur = sections; cur_name = kHelpLines[i] + 1; }
+    }
+    char sec[64];
+    std::snprintf(sec, sizeof(sec), "%s  %d/%d", cur_name, cur, sections);
+    draw_text(r, f.small, sec, SCREEN_W - 22, 13, MUTED, Align::Right);
+
+    const int rowh = 15;
+    int y = 32;
     for (int i = 0; i < rows && start + i < kHelpCount; ++i) {
-        draw_text(r, f.small, kHelpLines[start + i], 20, y, MUTED, Align::Left);
-        y += 18;
+        const int li = start + i;
+        if (help_is_heading(li)) {
+            fill_rect(r, 18, y + 3, 3, rowh - 6, ACCENT);   // accent bar
+            draw_text(r, f.list, kHelpLines[li] + 1, 26, y - 1, ACCENT, Align::Left);
+            const int tw = text_width(f.list, kHelpLines[li] + 1);
+            draw_line(r, 32 + tw, y + rowh / 2, SCREEN_W - 26, y + rowh / 2, SURFACE2);
+        } else {
+            draw_text(r, f.small, kHelpLines[li], 20, y, TEXT, Align::Left);
+        }
+        y += rowh;
     }
-    // scroll hint
+
+    // Scrollbar on the right edge.
     if (kHelpCount > rows) {
-        if (start > 0) draw_text(r, f.small, "^", SCREEN_W - 18, 32, ACCENT, Align::Center);
-        if (start + rows < kHelpCount) draw_text(r, f.small, "v", SCREEN_W - 18, SCREEN_H - 26, ACCENT, Align::Center);
+        const int tx = SCREEN_W - 16, ty = 32, th = rows * rowh;
+        fill_round_rect(r, tx, ty, 3, th, 1, SURFACE2);
+        const int bh = std::max(8, th * rows / kHelpCount);
+        const int by = ty + (th - bh) * start / (kHelpCount - rows);
+        fill_round_rect(r, tx, by, 3, bh, 1, ACCENT);
     }
-    draw_text(r, f.small, "i/Esc close   F/X scroll", SCREEN_W / 2, SCREEN_H - 22, ACCENT, Align::Center);
+    draw_text(r, f.small, "F/X scroll    Z/C section    Esc close",
+              SCREEN_W / 2, SCREEN_H - 21, MUTED, Align::Center);
+}
+
+// Draw the baked GitHub QR (dark modules on white, with a quiet zone) at scale.
+void draw_qr(Framebuffer& r, int x, int y, int scale) {
+    const int N = QR_GITHUB_N, q = 2;
+    const int side = (N + 2 * q) * scale;
+    fill_rect(r, x, y, side, side, Color{0xff, 0xff, 0xff, 0xff});
+    for (int row = 0; row < N; ++row)
+        for (int col = 0; col < N; ++col)
+            if (QR_GITHUB[row * N + col])
+                fill_rect(r, x + (col + q) * scale, y + (row + q) * scale, scale, scale,
+                          Color{0x00, 0x00, 0x00, 0xff});
+}
+
+void render_about(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H, {0x0a, 0x0c, 0x12, 0xf2});
+    panel_shadow(r, 10, 6, SCREEN_W - 20, SCREEN_H - 12, 8);
+    fill_round_rect(r, 10, 6, SCREEN_W - 20, SCREEN_H - 12, 8, SURFACE);
+    draw_text(r, f.title, "About", SCREEN_W / 2, 10, TEXT, Align::Center);
+
+    // QR to the GitHub page, right side.
+    const int qscale = 3;
+    const int qside = (QR_GITHUB_N + 4) * qscale;   // +4 = 2-module quiet zone each side
+    const int qx = SCREEN_W - 20 - qside, qy = 34;
+    draw_qr(r, qx, qy, qscale);
+    draw_text(r, f.small, "scan for GitHub", qx + qside / 2, qy + qside + 3, MUTED, Align::Center);
+
+    int tx = 24, y = 34;
+    draw_text(r, f.subtitle, "SaM Music player", tx, y, TEXT, Align::Left);      y += 20;
+    draw_text(r, f.list, "Version 1.0.0", tx, y, ACCENT, Align::Left);           y += 22;
+    draw_text(r, f.small, "Developer", tx, y, MUTED, Align::Left);               y += 14;
+    draw_text(r, f.list, "Sanchit Minda", tx, y, TEXT, Align::Left);             y += 18;
+    draw_text(r, f.small, "sanchitminda@gmail.com", tx, y, ACCENT, Align::Left); y += 15;
+    draw_text(r, f.small, "github.com/sanchitminda", tx, y, ACCENT, Align::Left); y += 20;
+    draw_text(r, f.small, "Open to sponsors!", tx, y, GOOD, Align::Left);
+
+    draw_text(r, f.small, "Esc close", SCREEN_W / 2, SCREEN_H - 16, MUTED, Align::Center);
+}
+
+// Shared pop-up list panel (title, scrolling rows, scrollbar, footer).
+// `control(i, rxEdge, y, cy, sel)` draws each row's right-hand control.
+template <typename ControlFn>
+void draw_list_panel(const RenderCtx& ctx, const char* title, const char* const* labels,
+                     int total, int cursor, int scroll_in, ControlFn control) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H, {0x0a, 0x0c, 0x12, 0xf2});
+    const int px = 40, pw = SCREEN_W - 80;
+    panel_shadow(r, px, 8, pw, SCREEN_H - 16, 8);
+    fill_round_rect(r, px, 8, pw, SCREEN_H - 16, 8, SURFACE);
+    draw_text(r, f.title, title, SCREEN_W / 2, 12, TEXT, Align::Center);
+
+    const int vis = menu_visible_rows();
+    int scroll = scroll_in;
+    if (scroll > total - vis) scroll = total - vis;
+    if (scroll < 0) scroll = 0;
+
+    const int top = 32, rowh = 18;
+    const int listw = pw - 10;          // leave room for a scrollbar on the right
+    for (int row = 0; row < vis; ++row) {
+        const int i = scroll + row;
+        if (i >= total) break;
+        const int y = top + row * rowh;
+        const bool sel = (i == cursor);
+        if (sel) fill_round_rect(r, px + 6, y - 2, listw - 12, rowh - 2, 4, SURFACE2);
+        draw_text(r, f.list, labels[i], px + 14, y, sel ? TEXT : MUTED, Align::Left);
+        control(i, px + listw - 14, y, y + 6, sel);
+    }
+
+    if (total > vis) {
+        const int trackx = px + pw - 6, tracky = top, trackh = vis * rowh;
+        fill_round_rect(r, trackx, tracky, 3, trackh, 1, SURFACE2);
+        const int th = trackh * vis / total;
+        const int ty = tracky + (trackh - th) * scroll / (total - vis);
+        fill_round_rect(r, trackx, ty, 3, th, 1, ACCENT);
+    }
+
+    const Model& mm = ctx.model;
+    if (!mm.web_url.empty())
+        draw_text(r, f.small, fit_text(f.small, mm.web_url, pw - 20), SCREEN_W / 2, SCREEN_H - 20, ACCENT, Align::Center);
+    else
+        draw_text(r, f.small, "F/X move  Enter select  Esc back", SCREEN_W / 2, SCREEN_H - 20, MUTED, Align::Center);
 }
 
 void render_menu(const RenderCtx& ctx) {
-    Framebuffer& r = ctx.fb;
-    const Fonts& f = ctx.fonts;
-    const Settings* s = ctx.settings;
-    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H, {0x0a, 0x0c, 0x12, 0xf2});
-    const int px = 40, pw = SCREEN_W - 80;
-    fill_round_rect(r, px, 8, pw, SCREEN_H - 16, 8, SURFACE);
-    draw_text(r, f.title, "Settings", SCREEN_W / 2, 12, TEXT, Align::Center);
+    static const char* labels[] = {"Browse library", "Add to playlist", "Settings",
+                                   "Help", "About", "Close"};
+    draw_list_panel(ctx, "Menu", labels, menu_item_count(), ctx.ui.menu_cursor,
+                    ctx.ui.menu_scroll, [&](int i, int rxEdge, int y, int, bool sel) {
+        if (i == 0 || (i >= 2 && i <= 4))
+            draw_text(ctx.fb, ctx.fonts.list, ">", rxEdge, y, sel ? ACCENT : MUTED, Align::Right);
+    });
+}
 
-    const char* labels[] = {"Layout", "Album art", "Visualizer", "Theme",
-                            "Library folders", "Rescan library", "Help", "Close"};
-    int tidx = s ? s->theme : 0;
-    if (tidx < 0 || tidx >= THEME_COUNT) tidx = 0;
-    const char* values[8] = {
-        s && s->split_screen ? "Split" : "Single",
-        s && s->show_art ? "On" : "Off",
-        s && s->visualizer ? "On" : "Off",
-        THEMES[tidx].name,
-        "", "", "", "",
-    };
-    int y = 32;
-    for (int i = 0; i < 8; ++i) {
-        const bool sel = (i == ctx.ui.menu_cursor);
-        if (sel) fill_round_rect(r, px + 6, y - 2, pw - 12, 16, 4, SURFACE2);
-        draw_text(r, f.list, labels[i], px + 14, y, sel ? TEXT : MUTED, Align::Left);
-        if (values[i][0]) draw_text(r, f.list, values[i], px + pw - 14, y, ACCENT, Align::Right);
-        y += 16;
-    }
-    draw_text(r, f.small, "F/X move  Enter select  Esc close", SCREEN_W / 2, SCREEN_H - 20, MUTED, Align::Center);
+void render_browse_menu(const RenderCtx& ctx) {
+    static const char* labels[] = {"All songs", "Albums", "Artists", "Folders", "Playlists", "Back"};
+    static const char* kinds[] = {"all", "album", "artist", "folder", "playlist"};
+    const Model& m = ctx.model;
+    draw_list_panel(ctx, "Browse library", labels, browse_item_count(), ctx.ui.browse_cursor,
+                    ctx.ui.browse_scroll, [&](int i, int rxEdge, int y, int cy, bool sel) {
+        if (i <= 4 && m.queue_kind == kinds[i])  // the source the song list shows now
+            fill_circle(ctx.fb, rxEdge - (i == 0 ? 3 : 14), cy, 3, GOOD);
+        if (i >= 1 && i <= 4)
+            draw_text(ctx.fb, ctx.fonts.list, ">", rxEdge, y, sel ? ACCENT : MUTED, Align::Right);
+    });
+}
+
+void render_settings(const RenderCtx& ctx) {
+    static const char* labels[] = {"Layout", "Album art", "Visualizer", "Appearance",
+                                   "Web streamer", "Library folders", "Rescan library", "Back"};
+    const Settings* s = ctx.settings;
+    const char* layout_val = s && s->split_screen ? "Split" : "Single";
+    draw_list_panel(ctx, "Settings", labels, settings_item_count(), ctx.ui.settings_cursor,
+                    ctx.ui.settings_scroll, [&](int i, int rxEdge, int y, int cy, bool sel) {
+        Framebuffer& r = ctx.fb;
+        switch (i) {
+            case 0: draw_value_arrows(r, ctx.fonts.list, layout_val, rxEdge, y, cy, sel); break;
+            case 1: draw_switch(r, rxEdge, cy, s && s->show_art); break;
+            case 2: draw_switch(r, rxEdge, cy, s && s->visualizer); break;
+            case 4: draw_switch(r, rxEdge, cy, s && s->web_streamer); break;
+            case 3: case 5:
+                draw_text(r, ctx.fonts.list, ">", rxEdge, y, sel ? ACCENT : MUTED, Align::Right); break;
+            default: break;  // Rescan / Back: actions
+        }
+    });
 }
 
 void render_split(const RenderCtx& ctx) {
@@ -371,19 +601,22 @@ void render_split(const RenderCtx& ctx) {
     const Model& m = ctx.model;
     const Fonts& f = ctx.fonts;
 
-    draw_text(r, f.small, "SaM Music", 8, 3, MUTED, Align::Left);
+    const std::string title = m.queue.empty() ? std::string("SaM Music") : list_header(m);
+    draw_text(r, f.small, fit_text(f.small, title, 200), 8, 3, MUTED, Align::Left);
     draw_status(ctx);
 
     const int divx = 150;
     draw_line(r, divx, 20, divx, 132, SURFACE2);
 
     // Left: playlist
+    const int total = m.list_size();
     const int top = 22, rowh = 16, rows = split_visible_rows();
     for (int i = 0; i < rows; ++i) {
-        const int idx = ctx.ui.scroll + i;
-        if (idx < 0 || idx >= (int)m.tracks.size()) break;
+        const int pos = ctx.ui.scroll + i;
+        const int idx = m.list_at(pos);
+        if (idx < 0) break;
         const int ry = top + i * rowh;
-        const bool sel = (idx == ctx.ui.selected);
+        const bool sel = (pos == ctx.ui.selected);
         const bool playing = (idx == m.index);
         if (sel) fill_round_rect(r, 2, ry - 1, divx - 8, rowh - 1, 3, SURFACE2);
         int tx = 6;
@@ -396,9 +629,9 @@ void render_split(const RenderCtx& ctx) {
         draw_text(r, f.small, fit_text(f.small, m.tracks[idx].title, divx - tx - 8),
                   tx, ry, tcol, Align::Left);
     }
-    if ((int)m.tracks.size() > rows) {
-        const int th = std::max(10, (rows * rowh) * rows / (int)m.tracks.size());
-        const int ty = top + ((rows * rowh) - th) * ctx.ui.scroll / std::max(1, (int)m.tracks.size() - rows);
+    if (total > rows) {
+        const int th = std::max(10, (rows * rowh) * rows / total);
+        const int ty = top + ((rows * rowh) - th) * ctx.ui.scroll / std::max(1, total - rows);
         fill_round_rect(r, divx - 4, top, 2, rows * rowh, 1, SURFACE2);
         fill_round_rect(r, divx - 4, ty, 2, th, 1, ACCENT);
     }
@@ -406,16 +639,7 @@ void render_split(const RenderCtx& ctx) {
     // Right: now playing
     const int rx = divx + 8, rw = SCREEN_W - rx - 6;
     const int cxr = rx + rw / 2;
-    const Cover* cov = ctx.cover;
-    const bool art = ctx.settings && ctx.settings->show_art && cov && cov->w > 0;
-    if (art) {
-        fill_round_rect(r, cxr - 24, 22, 48, 48, 4, SURFACE2);
-        blit565(r, cov->px.data(), cov->w, cov->h, cxr - cov->w / 2, 46 - cov->h / 2);
-    } else {
-        fill_circle(r, cxr, 46, 22, m.play == Model::Play::Playing ? ACCENT : SURFACE2);
-        fill_circle(r, cxr, 46, 17, SURFACE);
-        fill_circle(r, cxr, 46, 5, BG);
-    }
+    draw_centerpiece(ctx, cxr, 46, 22);
     if (m.index >= 0 && !m.title.empty()) {
         draw_text(r, f.subtitle, fit_text(f.subtitle, m.title, rw), cxr, 72, TEXT, Align::Center);
         draw_text(r, f.small, fit_text(f.small, m.artist, rw), cxr, 88, ACCENT, Align::Center);
@@ -426,10 +650,7 @@ void render_split(const RenderCtx& ctx) {
         draw_visualizer(r, m.viz, rx, 101, rw, 12);
     // progress
     const int bx = rx, by = 116, bw = rw, bh = 5;
-    fill_round_rect(r, bx, by, bw, bh, 2, TRACKBG);
-    double frac = m.dur_ms > 0 ? (double)m.pos_ms / (double)m.dur_ms : 0.0;
-    if (frac < 0) frac = 0; if (frac > 1) frac = 1;
-    if (bw * frac > 0) fill_round_rect(r, bx, by, (int)(bw * frac), bh, 2, ACCENT);
+    draw_progress(ctx, bx, by, bw, bh);
     draw_text(r, f.mono, fmt_time(m.pos_ms), bx, by + 8, MUTED, Align::Left);
     draw_text(r, f.mono, fmt_time(m.dur_ms), bx + bw, by + 8, MUTED, Align::Right);
 
@@ -442,6 +663,164 @@ void render_split(const RenderCtx& ctx) {
         {"menu", MUTED, 0},
     };
     draw_softbar(ctx, keys);
+}
+
+void render_appearance(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    const Settings* s = ctx.settings;
+    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H, BG);
+    draw_text(r, f.title, "Appearance", SCREEN_W / 2, 8, TEXT, Align::Center);
+
+    int cC = s ? s->theme : 0; if (cC < 0 || cC >= THEME_COUNT) cC = 0;
+    int iC = s ? (s->icon_set % 5 + 5) % 5 : 0;
+    int nC = s ? (s->now_playing % 5 + 5) % 5 : 0;
+    int aC = s ? (s->animations % 3 + 3) % 3 : 0;
+    const char* labels[4] = {"Color scheme", "Icon set", "Now playing", "Animations"};
+    const char* vals[4]   = {THEMES[cC].name, ICONSET_NAMES[iC], NOWPLAYING_NAMES[nC], ANIM_NAMES[aC]};
+
+    int y = 32;
+    for (int i = 0; i < 4; ++i) {
+        const bool sel = (i == ctx.ui.appearance_cursor);
+        if (sel) fill_round_rect(r, 20, y - 2, SCREEN_W - 40, 18, 4, SURFACE2);
+        draw_text(r, f.list, labels[i], 32, y, sel ? TEXT : MUTED, Align::Left);
+        draw_value_arrows(r, f.list, vals[i], SCREEN_W - 28, y, y + 6, sel);
+        y += 20;
+    }
+
+    // Live preview: palette swatches + sample icons in the chosen set.
+    const int py = 122;
+    draw_text(r, f.small, "Preview", 32, py - 16, MUTED, Align::Left);
+    Color sw[5] = {BG, SURFACE, ACCENT, ACCENT2, TEXT};
+    for (int i = 0; i < 5; ++i) fill_round_rect(r, 32 + i * 18, py, 14, 14, 3, sw[i]);
+    const int ix = 150, iy = py + 7;
+    icons::play(r, ix, iy, ACCENT);
+    icons::pause(r, ix + 26, iy, TEXT);
+    icons::next(r, ix + 52, iy, TEXT);
+    icons::shuffle(r, ix + 82, iy, ACCENT);
+    icons::menu(r, ix + 112, iy, TEXT);
+
+    draw_text(r, f.small, "F/X move   Z/C or Enter change   Esc back",
+              SCREEN_W / 2, SCREEN_H - 14, MUTED, Align::Center);
+}
+
+void render_grouplist(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    const auto& items = ctx.model.browse;
+    std::string hdr = ctx.ui.group_kind;
+    if (!hdr.empty()) hdr[0] = (char)std::toupper((unsigned char)hdr[0]);
+    draw_text(r, f.small, hdr.empty() ? "BROWSE" : hdr, 10, 4, MUTED, Align::Left);
+
+    if (items.empty()) {
+        draw_text(r, f.subtitle, "(nothing here)", SCREEN_W / 2, SCREEN_H / 2, MUTED, Align::Center);
+        draw_text(r, f.small, "Esc back", SCREEN_W / 2, SCREEN_H - 14, MUTED, Align::Center);
+        return;
+    }
+    const int rows = group_visible_rows();
+    int scroll = ctx.ui.group_scroll;
+    const int total = (int)items.size();
+    if (scroll > total - rows) scroll = total - rows > 0 ? total - rows : 0;
+    if (scroll < 0) scroll = 0;
+    int y = 22;
+    for (int i = 0; i < rows && scroll + i < total; ++i) {
+        const int idx = scroll + i;
+        const bool sel = (idx == ctx.ui.group_cursor);
+        if (sel) fill_round_rect(r, 6, y - 1, SCREEN_W - 12, 18, 4, SURFACE2);
+        char cnt[16];
+        std::snprintf(cnt, sizeof(cnt), "%d", items[idx].count);
+        const int cw = text_width(f.mono, cnt);
+        draw_text(r, f.list, fit_text(f.list, items[idx].name, SCREEN_W - 24 - cw - 8),
+                  12, y + 1, sel ? TEXT : MUTED, Align::Left);
+        draw_text(r, f.mono, cnt, SCREEN_W - 12, y + 2, MUTED, Align::Right);
+        y += 19;
+    }
+    if (total > rows) {
+        const int trackh = rows * 19;
+        const int bar = std::max(10, trackh * rows / total);
+        const int by = 22 + (trackh - bar) * scroll / std::max(1, total - rows);
+        fill_round_rect(r, SCREEN_W - 4, 22, 2, trackh, 1, SURFACE2);
+        fill_round_rect(r, SCREEN_W - 4, by, 2, bar, 1, ACCENT);
+    }
+    draw_text(r, f.small,
+              ctx.ui.group_kind == "playlist" ? "Enter play   d delete   Esc back"
+                                              : "Enter play   Esc back",
+              SCREEN_W / 2, SCREEN_H - 14, MUTED, Align::Center);
+}
+
+void render_plpick(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    const auto& items = ctx.model.browse;
+    const int track = ctx.ui.plpick_track;
+    std::string song = (track >= 0 && track < (int)ctx.model.tracks.size())
+                           ? ctx.model.tracks[track].title : "";
+    draw_text(r, f.small, fit_text(f.small, "ADD TO PLAYLIST:  " + song, SCREEN_W - 20),
+              10, 4, MUTED, Align::Left);
+
+    const int total = (int)items.size() + 1;   // row 0 = new playlist
+    const int rows = group_visible_rows();
+    int scroll = ctx.ui.plpick_scroll;
+    if (scroll > total - rows) scroll = total - rows;
+    if (scroll < 0) scroll = 0;
+    int y = 22;
+    for (int i = 0; i < rows && scroll + i < total; ++i) {
+        const int row = scroll + i;
+        const bool sel = (row == ctx.ui.plpick_cursor);
+        if (sel) fill_round_rect(r, 6, y - 1, SCREEN_W - 12, 18, 4, SURFACE2);
+        if (row == 0) {
+            draw_text(r, f.list, "+ New playlist", 12, y + 1, sel ? GOOD : ACCENT, Align::Left);
+        } else {
+            const BrowseItem& b = items[row - 1];
+            char cnt[16];
+            std::snprintf(cnt, sizeof(cnt), "%d", b.count);
+            const int cw = text_width(f.mono, cnt);
+            draw_text(r, f.list, fit_text(f.list, b.name, SCREEN_W - 24 - cw - 8),
+                      12, y + 1, sel ? TEXT : MUTED, Align::Left);
+            draw_text(r, f.mono, cnt, SCREEN_W - 12, y + 2, MUTED, Align::Right);
+        }
+        y += 19;
+    }
+    draw_text(r, f.small, "Enter add   Esc cancel", SCREEN_W / 2, SCREEN_H - 14, MUTED, Align::Center);
+}
+
+void render_plname(const RenderCtx& ctx) {
+    Framebuffer& r = ctx.fb;
+    const Fonts& f = ctx.fonts;
+    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H, {0x0a, 0x0c, 0x12, 0xf2});
+    const int px = 30, pw = SCREEN_W - 60, py = 36, ph = 92;
+    panel_shadow(r, px, py, pw, ph, 8);
+    fill_round_rect(r, px, py, pw, ph, 8, SURFACE);
+    draw_text(r, f.title, "New playlist", SCREEN_W / 2, py + 6, TEXT, Align::Center);
+
+    const int bx = px + 14, by = py + 36, bw = pw - 28, bh = 22;
+    fill_round_rect(r, bx, by, bw, bh, 4, BG);
+    const std::string& t = ctx.ui.plname_text;
+    const bool empty = t.empty();
+    const std::string shown = empty ? "Playlist name" : t;
+    // Keep the end of long names (where the caret is) in view.
+    std::string vis = shown;
+    while (text_width(f.list, vis) > bw - 16 && vis.size() > 1) vis.erase(0, 1);
+    draw_text(r, f.list, vis, bx + 6, by + 4, empty ? MUTED : TEXT, Align::Left);
+    if ((ctx.anim_ms / 500) % 2 == 0) {   // blinking caret
+        const int cx = bx + 6 + (empty ? 0 : text_width(f.list, vis)) + 1;
+        fill_rect(r, cx, by + 4, 2, bh - 8, ACCENT);
+    }
+    draw_text(r, f.small, "type a name   Enter save   Esc cancel",
+              SCREEN_W / 2, py + ph - 18, MUTED, Align::Center);
+}
+
+void draw_toast(const RenderCtx& ctx) {
+    const uint32_t dt = ctx.anim_ms - ctx.ui.toast_ms;
+    if (ctx.ui.toast.empty() || dt > 1800) return;
+    Framebuffer& r = ctx.fb;
+    FontFace* fs = ctx.fonts.small;
+    const std::string t = fit_text(fs, ctx.ui.toast, SCREEN_W - 40);
+    const int w = text_width(fs, t) + 20, h = 18;
+    const int x = (SCREEN_W - w) / 2, y = 112;
+    fill_round_rect(r, x + 2, y + 3, w, h, 6, Color{0, 0, 0, 0x50});
+    fill_round_rect(r, x, y, w, h, 6, SURFACE2);
+    draw_text(r, fs, t, SCREEN_W / 2, y + 3, TEXT, Align::Center);
 }
 
 void render_folders(const RenderCtx& ctx) {
@@ -501,23 +880,85 @@ void render_browser(const RenderCtx& ctx) {
 
 int library_visible_rows() { return 6; }
 int split_visible_rows() { return 7; }
-int menu_item_count() { return 8; }
+int menu_item_count() { return 6; }
+int browse_item_count() { return 6; }
+int settings_item_count() { return 8; }
+int menu_visible_rows() { return 6; }
 int help_line_count() { return kHelpCount; }
-int help_visible_rows() { return 6; }
+int help_visible_rows() { return 7; }
+
+int help_section_jump(int from, int dir) {
+    const int max_start = std::max(0, kHelpCount - help_visible_rows());
+    from = std::clamp(from, 0, max_start);
+    int target = from;
+    if (dir > 0) {
+        for (int i = from + 1; i < kHelpCount; ++i)
+            if (help_is_heading(i)) { target = i; break; }
+        if (target == from) target = max_start;          // no later section: go to end
+    } else {
+        target = 0;
+        for (int i = from - 1; i >= 0; --i)
+            if (help_is_heading(i)) { target = i; break; }
+    }
+    return std::min(target, max_start);
+}
 int folders_visible_rows() { return 6; }
 int browser_visible_rows() { return 7; }
+int group_visible_rows() { return 7; }
 
 void render(const RenderCtx& ctx) {
     fill_rect(ctx.fb, 0, 0, SCREEN_W, SCREEN_H, BG);
-    if (ctx.ui.browser) { render_browser(ctx); return; }
-    if (ctx.ui.folders) { render_folders(ctx); return; }
+    if (ctx.ui.browser) render_browser(ctx);
+    else if (ctx.ui.plpick) render_plpick(ctx);
+    else if (ctx.ui.grouplist) render_grouplist(ctx);
+    else if (ctx.ui.appearance) render_appearance(ctx);
+    else if (ctx.ui.folders) render_folders(ctx);
+    else {
+        const bool split = ctx.settings && ctx.settings->split_screen;
+        if (split) render_split(ctx);
+        else if (ctx.ui.view == View::Library) render_library(ctx);
+        else render_now_playing(ctx);
 
-    const bool split = ctx.settings && ctx.settings->split_screen;
-    if (split) render_split(ctx);
-    else if (ctx.ui.view == View::Library) render_library(ctx);
-    else render_now_playing(ctx);
+        if (ctx.ui.menu) render_menu(ctx);
+        else if (ctx.ui.browse_open) render_browse_menu(ctx);
+        else if (ctx.ui.settings_open) render_settings(ctx);
+        else if (ctx.ui.about) render_about(ctx);
+        else if (ctx.ui.help) render_help(ctx);
+    }
+    if (ctx.ui.plname) render_plname(ctx);
+    draw_toast(ctx);
 
-    if (ctx.ui.menu) render_menu(ctx);
-    else if (ctx.ui.help) render_help(ctx);
+    // Screen-change fade-in veil (Full animations only).
+    if (ctx.settings && ctx.settings->animations >= 2) {
+        const uint32_t dt = ctx.anim_ms - ctx.ui.transition_ms;
+        if (dt < 180) {
+            Color v = BG; v.a = (uint8_t)(0xB0 * (180 - dt) / 180);
+            fill_rect(ctx.fb, 0, 0, SCREEN_W, SCREEN_H, v);
+        }
+    }
+}
+
+void draw_splash(Framebuffer& r, Fonts& f, uint32_t ms) {
+    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H, BG);
+    const int cx = SCREEN_W / 2, cy = SCREEN_H / 2 - 8;
+    const float a = ms / 900.0f * 2 * 3.14159265f;
+    // Orbiting spinner dots that fade around the ring.
+    for (int i = 0; i < 12; ++i) {
+        const float t = (float)i / 12 * 2 * 3.14159265f;
+        const int x = cx + (int)(std::cos(t) * 26);
+        const int y = cy + (int)(std::sin(t) * 26);
+        float ph = std::fmod((t - a) / (2 * 3.14159265f) + 2.0f, 1.0f);
+        Color c = ACCENT; c.a = (uint8_t)(0x28 + (int)(0xd0 * (1.0f - ph)));
+        fill_circle(r, x, y, 3, c);
+    }
+    // Simple eighth-note mark in the middle.
+    fill_circle(r, cx - 3, cy + 5, 4, ACCENT);
+    fill_rect(r, cx + 1, cy - 9, 2, 14, ACCENT);
+    fill_triangle(r, cx + 3, cy - 9, cx + 9, cy - 6, cx + 3, cy - 2, ACCENT);
+
+    draw_text(r, f.title, "SaM Music", cx, cy + 34, TEXT, Align::Center);
+    const int nd = (ms / 400) % 4;
+    draw_text(r, f.small, std::string("Loading") + std::string(nd, '.'),
+              cx, cy + 56, MUTED, Align::Center);
 }
 

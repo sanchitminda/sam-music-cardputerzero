@@ -110,8 +110,21 @@ void fill_rect(Framebuffer& fb, int x, int y, int w, int h, Color c) {
 void fill_circle(Framebuffer& fb, int cx, int cy, int radius, Color c) {
     if (radius <= 0) return;
     for (int dy = -radius; dy <= radius; ++dy) {
-        int dx = (int)std::lround(std::sqrt((double)radius * radius - (double)dy * dy));
-        for (int x = cx - dx; x <= cx + dx; ++x) fb.put_pixel(x, cy + dy, c);
+        const double inner = (double)radius * radius - (double)dy * dy;
+        if (inner < 0) continue;
+        const double fx = std::sqrt(inner);        // exact half-span
+        const int xi = (int)std::floor(fx - 0.5);  // last fully-covered pixel
+        if (xi < 0) {                              // near the poles: one soft pixel
+            if (fx > 0.0) { Color e = c; e.a = (uint8_t)(c.a * std::min(1.0, fx)); fb.put_pixel(cx, cy + dy, e); }
+            continue;
+        }
+        for (int x = cx - xi; x <= cx + xi; ++x) fb.put_pixel(x, cy + dy, c);
+        const double cov = fx - 0.5 - xi;          // edge-pixel coverage
+        if (cov > 0.0) {
+            Color e = c; e.a = (uint8_t)(c.a * cov);
+            fb.put_pixel(cx + xi + 1, cy + dy, e);
+            fb.put_pixel(cx - xi - 1, cy + dy, e);
+        }
     }
 }
 
@@ -131,28 +144,47 @@ void fill_round_rect(Framebuffer& fb, int x, int y, int w, int h, int radius, Co
 void fill_triangle(Framebuffer& fb, int x1, int y1, int x2, int y2, int x3, int y3, Color c) {
     int minx = std::min({x1, x2, x3}), maxx = std::max({x1, x2, x3});
     int miny = std::min({y1, y2, y3}), maxy = std::max({y1, y2, y3});
+    minx = std::max(0, minx); miny = std::max(0, miny);
+    maxx = std::min(fb.width() - 1, maxx); maxy = std::min(fb.height() - 1, maxy);
     const double denom = (double)((y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3));
     if (denom == 0.0) return;
+    const int N = 3;  // 3x3 supersampling -> smooth edges
     for (int py = miny; py <= maxy; ++py) {
         for (int px = minx; px <= maxx; ++px) {
-            double a = ((y2 - y3) * (px - x3) + (x3 - x2) * (py - y3)) / denom;
-            double b = ((y3 - y1) * (px - x3) + (x1 - x3) * (py - y3)) / denom;
-            double g = 1.0 - a - b;
-            if (a >= -0.001 && b >= -0.001 && g >= -0.001) fb.put_pixel(px, py, c);
+            int hits = 0;
+            for (int sy = 0; sy < N; ++sy) {
+                for (int sx = 0; sx < N; ++sx) {
+                    const double fx = px + (sx + 0.5) / N, fy = py + (sy + 0.5) / N;
+                    const double a = ((y2 - y3) * (fx - x3) + (x3 - x2) * (fy - y3)) / denom;
+                    const double b = ((y3 - y1) * (fx - x3) + (x1 - x3) * (fy - y3)) / denom;
+                    const double g = 1.0 - a - b;
+                    if (a >= 0 && b >= 0 && g >= 0) ++hits;
+                }
+            }
+            if (hits) {
+                Color e = c; e.a = (uint8_t)(c.a * hits / (N * N));
+                fb.put_pixel(px, py, e);
+            }
         }
     }
 }
 
 void draw_line(Framebuffer& fb, int x0, int y0, int x1, int y1, Color c) {
-    int dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-    int dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    for (;;) {
-        fb.put_pixel(x0, y0, c);
-        if (x0 == x1 && y0 == y1) break;
-        int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x0 += sx; }
-        if (e2 <= dx) { err += dx; y0 += sy; }
+    bool steep = std::abs(y1 - y0) > std::abs(x1 - x0);
+    if (steep) { std::swap(x0, y0); std::swap(x1, y1); }
+    if (x0 > x1) { std::swap(x0, x1); std::swap(y0, y1); }
+    const int dx = x1 - x0, dy = y1 - y0;
+    const double grad = dx ? (double)dy / dx : 0.0;
+    double y = y0;
+    for (int x = x0; x <= x1; ++x) {
+        const int iy = (int)std::floor(y);
+        const double f = y - iy;
+        Color a = c, b = c;
+        a.a = (uint8_t)(c.a * (1.0 - f));
+        b.a = (uint8_t)(c.a * f);
+        if (steep) { fb.put_pixel(iy, x, a); if (f > 0) fb.put_pixel(iy + 1, x, b); }
+        else       { fb.put_pixel(x, iy, a); if (f > 0) fb.put_pixel(x, iy + 1, b); }
+        y += grad;
     }
 }
 

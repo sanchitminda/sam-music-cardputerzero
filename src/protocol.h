@@ -16,12 +16,26 @@
 //   REPEAT off|all|one
 //   SHUFFLE on|off
 //   RESCAN                     rescan the music directory
+//   VIZ on|off                 stream FFT visualizer bands
+//   WEB on|off                 start/stop the HTTP streamer + NAS
+//   WEBURL                     request the current streamer URL
+//   BROWSE album|artist|folder|playlist   list groups to play
+//   PLAYGROUP <id>             play the id'th group from the last BROWSE as a queue
+//   ALLSONGS                   drop the queue; play from the whole library
+//   PLADD <index>\t<name>      add library track to playlist <name> (creates it)
+//   PLREM <index>\t<name>      remove library track from playlist <name>
+//   PLDELETE <name>            delete playlist file <name>
 //
 // daemon -> UI messages (one per line):
 //   STATE <state> <index> <count> <pos_ms> <dur_ms> <vol> <mute> <repeat> <shuffle>
 //       state  : stopped|playing|paused
 //       repeat : off|all|one      shuffle/mute : 0|1
 //   META <title>\t<artist>\t<album>      (current track; tab-separated)
+//   WEBURL <url|on|off>                  streamer address, "on" (IP unknown) or "off"
+//   BROWSE_BEGIN <kind> <count>
+//   BROWSE <id>\t<name>\t<trackcount>
+//   BROWSE_END
+//   QUEUE <kind>\t<name>\t<index index ...>   active queue; kind "all" = whole library
 //   TRACKS_BEGIN <count>
 //   TRACK <index>\t<title>\t<artist>\t<dur_ms>
 //   TRACKS_END

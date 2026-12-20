@@ -23,6 +23,11 @@ extern const int THEME_COUNT;
 extern Theme active;            // the currently applied theme
 void apply_theme(int idx);      // sets `active` = THEMES[idx] (wraps/clamps)
 
+// Names for the appearance screen (5 each).
+extern const char* ICONSET_NAMES[5];     // soft/modern/techno/soothing/sharp
+extern const char* NOWPLAYING_NAMES[5];  // vinyl/CD/cassette/speaker/equalizer
+extern const char* ANIM_NAMES[3];        // off/subtle/full
+
 // Named colours resolve to the active theme, so switching themes at runtime
 // updates every view without touching call sites.
 inline Color& BG       = active.bg;

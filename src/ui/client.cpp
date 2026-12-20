@@ -127,6 +127,19 @@ void Client::apply_line(const std::string& line, Model& model) {
         model.album = parts.size() > 2 ? parts[2] : "";
     } else if (verb == "ART") {
         model.art_path = rest;  // empty when the track has no embedded art
+    } else if (verb == "WEBURL") {
+        // "off" = disabled; "on" = enabled but IP unknown; otherwise a URL.
+        model.web_url = (rest == "off") ? "" : rest;
+    } else if (verb == "QUEUE") {
+        auto p = split_tabs(rest);   // kind, name, "i i i"
+        model.queue_kind = p.size() > 0 && !p[0].empty() ? p[0] : "all";
+        model.queue_name = p.size() > 1 ? p[1] : "";
+        model.queue.clear();
+        if (p.size() > 2) {
+            std::istringstream is(p[2]);
+            int v;
+            while (is >> v) model.queue.push_back(v);
+        }
     } else if (verb == "VIZ") {
         model.viz.clear();
         std::istringstream is(rest);
@@ -161,6 +174,21 @@ void Client::apply_line(const std::string& line, Model& model) {
         receiving_folders_ = false;
         model.folders = std::move(pending_folders_);
         pending_folders_.clear();
+    } else if (verb == "BROWSE_BEGIN") {
+        receiving_browse_ = true;
+        pending_browse_.clear();
+    } else if (verb == "BROWSE") {
+        if (receiving_browse_) {
+            auto p = split_tabs(rest);   // id, name, count
+            BrowseItem b;
+            b.name = p.size() > 1 ? p[1] : "";
+            b.count = p.size() > 2 ? (int)std::strtol(p[2].c_str(), nullptr, 10) : 0;
+            pending_browse_.push_back(std::move(b));
+        }
+    } else if (verb == "BROWSE_END") {
+        receiving_browse_ = false;
+        model.browse = std::move(pending_browse_);
+        pending_browse_.clear();
     }
 }
 

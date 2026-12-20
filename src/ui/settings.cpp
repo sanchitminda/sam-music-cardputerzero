@@ -25,7 +25,11 @@ void Settings::load() {
         if (std::strcmp(key, "split_screen") == 0) split_screen = val != 0;
         else if (std::strcmp(key, "show_art") == 0) show_art = val != 0;
         else if (std::strcmp(key, "visualizer") == 0) visualizer = val != 0;
+        else if (std::strcmp(key, "web_streamer") == 0) web_streamer = val != 0;
         else if (std::strcmp(key, "theme") == 0) theme = val;
+        else if (std::strcmp(key, "icon_set") == 0) icon_set = val;
+        else if (std::strcmp(key, "now_playing") == 0) now_playing = val;
+        else if (std::strcmp(key, "animations") == 0) animations = val;
     }
     std::fclose(f);
 }
@@ -40,6 +44,10 @@ void Settings::save() const {
     std::fprintf(f, "split_screen=%d\n", split_screen ? 1 : 0);
     std::fprintf(f, "show_art=%d\n", show_art ? 1 : 0);
     std::fprintf(f, "visualizer=%d\n", visualizer ? 1 : 0);
+    std::fprintf(f, "web_streamer=%d\n", web_streamer ? 1 : 0);
     std::fprintf(f, "theme=%d\n", theme);
+    std::fprintf(f, "icon_set=%d\n", icon_set);
+    std::fprintf(f, "now_playing=%d\n", now_playing);
+    std::fprintf(f, "animations=%d\n", animations);
     std::fclose(f);
 }

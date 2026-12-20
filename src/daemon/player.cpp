@@ -189,6 +189,7 @@ int Player::poll_button() {
 void Player::set_library(std::vector<Track> tracks) {
     const std::string prev_path = (index_ >= 0 && index_ < (int)lib_.size()) ? lib_[index_].path : "";
     lib_ = std::move(tracks);
+    queue_.clear();            // indices are no longer valid after a rescan
     rebuild_order();
 
     // Keep playing the same file across a rescan if it still exists.
@@ -210,8 +211,12 @@ const Track* Player::current() const {
 }
 
 void Player::rebuild_order() {
-    order_.resize(lib_.size());
-    std::iota(order_.begin(), order_.end(), 0);
+    if (!queue_.empty()) {
+        order_ = queue_;       // play only the queued subset
+    } else {
+        order_.resize(lib_.size());
+        std::iota(order_.begin(), order_.end(), 0);
+    }
     if (shuffle_ && order_.size() > 1) {
         std::mt19937 rng(std::random_device{}());
         std::shuffle(order_.begin(), order_.end(), rng);
@@ -353,7 +358,29 @@ void Player::prev() {
 
 void Player::play_index(int i) {
     if (i < 0 || i >= (int)lib_.size()) return;
+    // Picking a song outside the active queue drops back to whole-library playback.
+    if (!queue_.empty() && std::find(queue_.begin(), queue_.end(), i) == queue_.end()) {
+        queue_.clear();
+        rebuild_order();
+    }
     load_and_play(i);
+}
+
+void Player::set_queue(const std::vector<int>& indices) {
+    queue_.clear();
+    for (int i : indices)
+        if (i >= 0 && i < (int)lib_.size()) queue_.push_back(i);
+    rebuild_order();
+}
+
+void Player::play_queue(const std::vector<int>& indices) {
+    queue_.clear();
+    for (int i : indices)
+        if (i >= 0 && i < (int)lib_.size()) queue_.push_back(i);
+    if (queue_.empty()) return;
+    rebuild_order();               // order_ := queue_ (optionally shuffled)
+    order_pos_ = 0;
+    load_and_play(order_[0]);
 }
 
 void Player::seek_abs(double seconds) {

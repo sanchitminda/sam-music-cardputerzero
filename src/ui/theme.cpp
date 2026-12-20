@@ -12,6 +12,10 @@ const Theme THEMES[] = {
 };
 const int THEME_COUNT = (int)(sizeof(THEMES) / sizeof(THEMES[0]));
 
+const char* ICONSET_NAMES[5]    = {"Soft", "Modern", "Techno", "Soothing", "Sharp"};
+const char* NOWPLAYING_NAMES[5] = {"Vinyl", "CD", "Cassette", "Speaker", "Equalizer"};
+const char* ANIM_NAMES[3]       = {"Off", "Subtle", "Full"};
+
 Theme active = THEMES[0];
 
 void apply_theme(int idx) {

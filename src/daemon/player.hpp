@@ -39,6 +39,12 @@ public:
     void next();
     void prev();
     void play_index(int i);
+    // Play a specific set of library indices as a self-contained queue
+    // (next/prev stay within it; repeat-all loops it). Empty clears the queue.
+    void play_queue(const std::vector<int>& indices);
+    // Replace the queue without interrupting the current track.
+    void set_queue(const std::vector<int>& indices);
+    const std::vector<int>& queue() const { return queue_; }
 
     void seek_abs(double seconds);
     void seek_rel(double delta_seconds);
@@ -106,6 +112,7 @@ private:
 
     std::vector<Track> lib_;
     std::vector<int> order_;   // playback order (identity, or shuffled)
+    std::vector<int> queue_;   // active queue (library indices); empty = whole library
     int order_pos_ = -1;       // position within order_ of the current track
 
     Play play_ = Play::Stopped;

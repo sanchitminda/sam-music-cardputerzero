@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <system_error>
+#include <unordered_map>
 
 #ifdef HAVE_TAGLIB
 #include <taglib/fileref.h>
@@ -175,4 +176,166 @@ void save_cache(const std::string& file, const std::vector<Track>& tracks) {
                      clean_field(t.album).c_str(), t.duration_ms);
     }
     std::fclose(f);
+}
+
+std::vector<Group> group_tracks(const std::vector<Track>& tracks, GroupKind kind) {
+    // Preserve insertion order of first appearance, then sort groups by name.
+    std::vector<Group> groups;
+    std::unordered_map<std::string, int> index_of;  // key -> position in `groups`
+    for (int i = 0; i < (int)tracks.size(); ++i) {
+        const Track& t = tracks[i];
+        std::string key, name;
+        if (kind == GroupKind::Album) {
+            name = t.album.empty() ? "Unknown Album" : t.album;
+            key = name;
+        } else if (kind == GroupKind::Artist) {
+            name = t.artist.empty() ? "Unknown Artist" : t.artist;
+            key = name;
+        } else {  // Folder
+            fs::path p(t.path);
+            fs::path parent = p.parent_path();
+            key = parent.string();
+            name = parent.filename().string();
+            if (name.empty()) name = key;
+        }
+        auto it = index_of.find(key);
+        if (it == index_of.end()) {
+            index_of[key] = (int)groups.size();
+            groups.push_back({name, {i}});
+        } else {
+            groups[it->second].indices.push_back(i);
+        }
+    }
+    std::sort(groups.begin(), groups.end(),
+              [](const Group& a, const Group& b) { return to_lower(a.name) < to_lower(b.name); });
+    return groups;
+}
+
+std::vector<std::string> find_playlists(const std::vector<std::string>& dirs) {
+    std::vector<std::string> out;
+    std::error_code ec;
+    for (const std::string& dir : dirs) {
+        if (!fs::exists(dir, ec)) continue;
+        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+        for (; it != end; it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            if (!it->is_regular_file(ec)) continue;
+            const std::string low = to_lower(it->path().string());
+            const bool is_m3u  = low.size() >= 4 && low.compare(low.size() - 4, 4, ".m3u") == 0;
+            const bool is_m3u8 = low.size() >= 5 && low.compare(low.size() - 5, 5, ".m3u8") == 0;
+            if (is_m3u || is_m3u8) out.push_back(it->path().string());
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::vector<int> resolve_playlist(const std::string& m3u, const std::vector<Track>& tracks) {
+    // Map canonical track paths -> library index for fast lookup.
+    std::error_code ec;
+    std::unordered_map<std::string, int> by_path;
+    for (int i = 0; i < (int)tracks.size(); ++i) {
+        fs::path c = fs::weakly_canonical(fs::path(tracks[i].path), ec);
+        by_path[(ec ? fs::path(tracks[i].path) : c).string()] = i;
+        ec.clear();
+    }
+    std::vector<int> out;
+    FILE* f = std::fopen(m3u.c_str(), "r");
+    if (!f) return out;
+    const fs::path base = fs::path(m3u).parent_path();
+    char buf[4096];
+    while (std::fgets(buf, sizeof(buf), f)) {
+        std::string line(buf);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        if (line.empty() || line[0] == '#') continue;   // skip blanks + #EXTINF etc.
+        fs::path entry(line);
+        if (entry.is_relative()) entry = base / entry;
+        fs::path c = fs::weakly_canonical(entry, ec);
+        if (ec) { ec.clear(); c = entry; }
+        auto it = by_path.find(c.string());
+        if (it != by_path.end()) out.push_back(it->second);
+    }
+    std::fclose(f);
+    return out;
+}
+
+namespace {
+
+std::string canon(const fs::path& p) {
+    std::error_code ec;
+    fs::path c = fs::weakly_canonical(p, ec);
+    return (ec ? p : c).string();
+}
+
+// Read a playlist's lines; `entry_canon` gets each media entry's canonical path
+// ("" for comment/blank lines) so callers can match tracks.
+std::vector<std::string> read_lines(const std::string& m3u, std::vector<std::string>* entry_canon) {
+    std::vector<std::string> lines;
+    FILE* f = std::fopen(m3u.c_str(), "r");
+    if (!f) return lines;
+    const fs::path base = fs::path(m3u).parent_path();
+    char buf[4096];
+    while (std::fgets(buf, sizeof(buf), f)) {
+        std::string line(buf);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        lines.push_back(line);
+        if (entry_canon) {
+            if (line.empty() || line[0] == '#') { entry_canon->push_back(""); continue; }
+            fs::path e(line);
+            if (e.is_relative()) e = base / e;
+            entry_canon->push_back(canon(e));
+        }
+    }
+    std::fclose(f);
+    return lines;
+}
+
+} // namespace
+
+std::string playlist_path_for(const std::vector<std::string>& dirs, const std::string& name) {
+    // Keep a plain file name: no separators, no leading dots, no control chars.
+    std::string clean;
+    for (char c : name)
+        if (c != '/' && c != '\\' && (unsigned char)c >= 0x20) clean.push_back(c);
+    while (!clean.empty() && (clean.front() == '.' || clean.front() == ' ')) clean.erase(0, 1);
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    if (clean.empty() || dirs.empty()) return "";
+
+    for (const std::string& p : find_playlists(dirs))
+        if (fs::path(p).stem().string() == clean) return p;
+    return (fs::path(dirs.front()) / "Playlists" / (clean + ".m3u")).string();
+}
+
+bool playlist_append(const std::string& m3u, const std::string& track_path) {
+    std::error_code ec;
+    std::vector<std::string> entries;
+    const bool exists = fs::exists(m3u, ec);
+    if (exists) {
+        read_lines(m3u, &entries);
+        const std::string want = canon(track_path);
+        for (const std::string& e : entries)
+            if (e == want) return true;   // already listed
+    } else {
+        fs::create_directories(fs::path(m3u).parent_path(), ec);
+    }
+    FILE* f = std::fopen(m3u.c_str(), "a");
+    if (!f) return false;
+    if (!exists) std::fputs("#EXTM3U\n", f);
+    std::fprintf(f, "%s\n", track_path.c_str());
+    std::fclose(f);
+    return true;
+}
+
+bool playlist_remove(const std::string& m3u, const std::string& track_path) {
+    std::vector<std::string> entries;
+    std::vector<std::string> lines = read_lines(m3u, &entries);
+    if (lines.empty()) return false;
+    const std::string want = canon(track_path);
+    FILE* f = std::fopen(m3u.c_str(), "w");
+    if (!f) return false;
+    for (size_t i = 0; i < lines.size(); ++i)
+        if (entries[i] != want) std::fprintf(f, "%s\n", lines[i].c_str());
+    std::fclose(f);
+    return true;
 }

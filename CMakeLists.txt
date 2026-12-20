@@ -36,6 +36,7 @@ set(MUSICD_SRC
   src/daemon/library.cpp
   src/daemon/player.cpp
   src/daemon/server.cpp
+  src/daemon/webserver.cpp
   src/daemon/miniaudio_impl.c
 )
 if(FFMPEG_FOUND)
@@ -70,6 +71,8 @@ add_executable(cardputer-music
   src/ui/text.cpp
   src/ui/input.cpp
   src/ui/views.cpp
+  src/ui/icons.cpp
+  src/ui/centerpiece.cpp
   src/ui/art.cpp
   src/ui/settings.cpp
   src/ui/theme.cpp
