@@ -25,17 +25,37 @@
 //   PLADD <index>\t<name>      add library track to playlist <name> (creates it)
 //   PLREM <index>\t<name>      remove library track from playlist <name>
 //   PLDELETE <name>            delete playlist file <name>
+//   CONFIG                     request all daemon settings
+//   SET <key> <int>            change a daemon setting (see daemon/config.cpp)
+//   SLEEP <minutes>            start the sleep timer (0 = off)
+//   SEARCH <text>              find songs (every word in title/artist/album)
+//   UPNEXT add|next <index>    queue a library track at the end / front of Up next
+//   UPNEXT remove|jump <pos>   drop an Up next item / play it now
+//   UPNEXT move <from> <to>    reorder Up next;  UPNEXT clear
+//   SOURCES                    list music sources
+//   SOURCE use <id>            switch the active source (remembered for next start)
+//   STATION add <name>\t<url>  add an internet-radio station;  STATION remove <index>
+//   SRVADD subsonic|jellyfin\t<name>\t<url>\t<user>\t<password>\t<insecure 0|1>
+//                              add a server (checked first; only a token is stored)
+//   SRVREMOVE <id> / SRVTEST <id>   remove a server / check it is reachable
 //
 // daemon -> UI messages (one per line):
-//   STATE <state> <index> <count> <pos_ms> <dur_ms> <vol> <mute> <repeat> <shuffle>
+//   STATE <state> <index> <count> <pos_ms> <dur_ms> <vol> <mute> <repeat> <shuffle> <buffering>
 //       state  : stopped|playing|paused
-//       repeat : off|all|one      shuffle/mute : 0|1
+//       repeat : off|all|one      shuffle/mute/buffering : 0|1
+//   ERROR <text>                         something failed (e.g. a stream couldn't connect)
+//   SOURCES_BEGIN <n> / SOURCE <id>\t<type>\t<name>\t<active> / SOURCES_END
+//   SRVRESULT ok <id> | SRVRESULT error <text>   reply to SRVADD / SRVTEST
 //   META <title>\t<artist>\t<album>      (current track; tab-separated)
 //   WEBURL <url|on|off>                  streamer address, "on" (IP unknown) or "off"
 //   BROWSE_BEGIN <kind> <count>
 //   BROWSE <id>\t<name>\t<trackcount>
 //   BROWSE_END
 //   QUEUE <kind>\t<name>\t<index index ...>   active queue; kind "all" = whole library
+//   CONFIG <key> <int>                    a daemon setting (sent on connect and on change)
+//   SLEEP <seconds_left>                  sleep timer (0 = off)
+//   UPNEXT <index index ...>              Up next list (library indices)
+//   SEARCH_BEGIN <n> / SEARCH <index> / SEARCH_END   search results
 //   TRACKS_BEGIN <count>
 //   TRACK <index>\t<title>\t<artist>\t<dur_ms>
 //   TRACKS_END

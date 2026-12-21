@@ -3,6 +3,7 @@
 #include "ui/icons.hpp"
 #include "ui/input.hpp"
 #include "ui/settings.hpp"
+#include "ui/settings_pages.hpp"
 #include "ui/theme.hpp"
 #include "ui/views.hpp"
 
@@ -27,18 +28,24 @@ void clamp_selection(const Model& m, UiState& ui, int rows) {
     ui.scroll = std::clamp(ui.scroll, 0, std::max(0, n - rows));
 }
 
-// Character for a key in text-entry mode (lowercase; 0 = not a text key).
-// Note this keyboard sends KEY_HELP for the H key.
-char key_char(int code) {
-    static const struct { int code; char ch; } map[] = {
-        {KEY_Q,'q'},{KEY_W,'w'},{KEY_E,'e'},{KEY_R,'r'},{KEY_T,'t'},{KEY_Y,'y'},{KEY_U,'u'},
-        {KEY_I,'i'},{KEY_O,'o'},{KEY_P,'p'},{KEY_A,'a'},{KEY_S,'s'},{KEY_D,'d'},{KEY_F,'f'},
-        {KEY_G,'g'},{KEY_H,'h'},{KEY_HELP,'h'},{KEY_J,'j'},{KEY_K,'k'},{KEY_L,'l'},{KEY_Z,'z'},
-        {KEY_X,'x'},{KEY_C,'c'},{KEY_V,'v'},{KEY_B,'b'},{KEY_N,'n'},{KEY_M,'m'},
-        {KEY_1,'1'},{KEY_2,'2'},{KEY_3,'3'},{KEY_4,'4'},{KEY_5,'5'},{KEY_6,'6'},{KEY_7,'7'},
-        {KEY_8,'8'},{KEY_9,'9'},{KEY_0,'0'},{KEY_SPACE,' '},{KEY_MINUS,'-'},{KEY_DOT,'.'},
+// Character for a key in text-entry mode (0 = not a text key). `shift` gives
+// capitals and the shifted symbols (US layout). This keyboard sends KEY_HELP for H.
+char key_char(int code, bool shift) {
+    static const struct { int code; char ch; char sh; } map[] = {
+        {KEY_Q,'q','Q'},{KEY_W,'w','W'},{KEY_E,'e','E'},{KEY_R,'r','R'},{KEY_T,'t','T'},
+        {KEY_Y,'y','Y'},{KEY_U,'u','U'},{KEY_I,'i','I'},{KEY_O,'o','O'},{KEY_P,'p','P'},
+        {KEY_A,'a','A'},{KEY_S,'s','S'},{KEY_D,'d','D'},{KEY_F,'f','F'},{KEY_G,'g','G'},
+        {KEY_H,'h','H'},{KEY_HELP,'h','H'},{KEY_J,'j','J'},{KEY_K,'k','K'},{KEY_L,'l','L'},
+        {KEY_Z,'z','Z'},{KEY_X,'x','X'},{KEY_C,'c','C'},{KEY_V,'v','V'},{KEY_B,'b','B'},
+        {KEY_N,'n','N'},{KEY_M,'m','M'},
+        {KEY_1,'1','!'},{KEY_2,'2','@'},{KEY_3,'3','#'},{KEY_4,'4','$'},{KEY_5,'5','%'},
+        {KEY_6,'6','^'},{KEY_7,'7','&'},{KEY_8,'8','*'},{KEY_9,'9','('},{KEY_0,'0',')'},
+        {KEY_SPACE,' ',' '},{KEY_MINUS,'-','_'},{KEY_EQUAL,'=','+'},{KEY_DOT,'.','>'},
+        {KEY_COMMA,',','<'},{KEY_SLASH,'/','?'},{KEY_SEMICOLON,';',':'},
+        {KEY_APOSTROPHE,'\'','"'},{KEY_LEFTBRACE,'[','{'},{KEY_RIGHTBRACE,']','}'},
+        {KEY_BACKSLASH,'\\','|'},{KEY_GRAVE,'`','~'},
     };
-    for (const auto& e : map) if (e.code == code) return e.ch;
+    for (const auto& e : map) if (e.code == code) return shift ? e.sh : e.ch;
     return 0;
 }
 
@@ -144,6 +151,8 @@ int main(int, char**) {
     uint32_t last_anim_draw = 0;
     int last_screen = -1;
     std::string last_queue_sig;
+    int last_error_seq = 0;
+    int last_srv_seq = 0;
 
     while (running) {
         const uint32_t t = now_ms();
@@ -151,7 +160,8 @@ int main(int, char**) {
         const bool transitioning = anim_level >= 2 && (t - uistate.transition_ms) < 200;
         const bool clicking = anim_level > 0 && (t - uistate.press_ms) < 200;
         // A confirmation message (so it disappears on time) or the name caret.
-        const bool overlay = uistate.plname ||
+        const bool overlay = uistate.plname || (uistate.search && uistate.search_typing) ||
+                             uistate.srvform_edit >= 0 || model.buffering ||
                              (!uistate.toast.empty() && (t - uistate.toast_ms) < 1900);
         const bool animating = overlay || (anim_level > 0 &&
             (model.play == Model::Play::Playing || transitioning || clicking));
@@ -186,8 +196,8 @@ int main(int, char**) {
                 uistate.menu = true; uistate.menu_cursor = cursor;
                 uistate.menu_scroll = 0; follow(cursor, uistate.menu_scroll);
             };
-            auto open_settings = [&](int cursor) {
-                uistate.settings_open = true; uistate.settings_cursor = cursor;
+            auto open_settings = [&](int page, int cursor) {
+                uistate.settings_open = true; uistate.spage = page; uistate.settings_cursor = cursor;
                 uistate.settings_scroll = 0; follow(cursor, uistate.settings_scroll);
             };
             auto open_browse = [&](int cursor) {
@@ -214,6 +224,10 @@ int main(int, char**) {
                 client.send("PLADD " + std::to_string(uistate.plpick_track) + "\t" + name);
                 show_toast("Added to " + name);
             };
+            auto open_search = [&]() {   // keeps the last query so it's quick to refine
+                uistate.search = true; uistate.search_typing = true;
+                uistate.search_cursor = 0; uistate.search_scroll = 0;
+            };
 
             // --- New-playlist name entry (raw keys: letters type, not navigate) ---
             if (uistate.plname) {
@@ -226,7 +240,7 @@ int main(int, char**) {
                     continue;
                 }
                 if (code == KEY_BACKSPACE) { if (!t.empty()) t.pop_back(); continue; }
-                const char ch = key_char(code);
+                const char ch = key_char(code, kbd.shift());
                 if (ch && t.size() < 40 && !(ch == ' ' && t.empty())) t.push_back(ch);
                 continue;
             }
@@ -245,6 +259,179 @@ int main(int, char**) {
                 continue;
             }
 
+            // --- Search: typing the query (raw keys), then picking a result ---
+            if (uistate.search) {
+                std::string& t = uistate.search_text;
+                if (uistate.search_typing) {
+                    if (code == KEY_ESC) { uistate.search = false; continue; }
+                    if (code == KEY_ENTER || code == KEY_KPENTER) {
+                        if (!model.search.empty()) {
+                            uistate.search_typing = false;
+                            uistate.search_cursor = 0; uistate.search_scroll = 0;
+                        }
+                        continue;
+                    }
+                    bool changed = false;
+                    if (code == KEY_BACKSPACE) { if (!t.empty()) { t.pop_back(); changed = true; } }
+                    else {
+                        const char ch = key_char(code, kbd.shift());
+                        if (ch && t.size() < 40 && !(ch == ' ' && t.empty())) { t.push_back(ch); changed = true; }
+                    }
+                    if (changed) {
+                        if (t.empty()) model.search.clear();
+                        else client.send("SEARCH " + t);
+                    }
+                    continue;
+                }
+                const int total = (int)model.search.size();
+                if (up)   { uistate.search_cursor--; clamp_cursor(uistate.search_cursor, uistate.search_scroll, total, search_visible_rows()); continue; }
+                if (down) { uistate.search_cursor++; clamp_cursor(uistate.search_cursor, uistate.search_scroll, total, search_visible_rows()); continue; }
+                if (code == KEY_ESC) { uistate.search_typing = true; continue; }
+                if (total == 0 || uistate.search_cursor >= total) continue;
+                const int idx = model.search[uistate.search_cursor];
+                if (code == KEY_ENTER || code == KEY_KPENTER || code == KEY_SPACE) {
+                    client.send("PLAYINDEX " + std::to_string(idx));
+                    uistate.search = false;
+                    if (!settings.split_screen) uistate.view = View::NowPlaying;
+                } else if (code == KEY_Q) {
+                    client.send("UPNEXT add " + std::to_string(idx));
+                    show_toast("Added to Up next");
+                } else if (code == KEY_A) {
+                    open_plpick(idx);
+                }
+                continue;
+            }
+
+            // --- Queue (Up next) ---
+            if (uistate.queue) {
+                const int n = (int)model.upnext.size();
+                const int total = n > 0 ? n + 1 : 0;   // + "Clear queue"
+                int& c = uistate.queue_cursor;
+                if (up)   { c--; clamp_cursor(c, uistate.queue_scroll, total, queue_visible_rows()); continue; }
+                if (down) { c++; clamp_cursor(c, uistate.queue_scroll, total, queue_visible_rows()); continue; }
+                if (code == KEY_ESC) { uistate.queue = false; open_menu(2); continue; }
+                if (total == 0) continue;
+                clamp_cursor(c, uistate.queue_scroll, total, queue_visible_rows());
+                const bool enter = code == KEY_ENTER || code == KEY_KPENTER || code == KEY_SPACE;
+                if (c < n) {
+                    if (left && c > 0) {
+                        client.send("UPNEXT move " + std::to_string(c) + " " + std::to_string(c - 1)); c--;
+                    } else if (right && c < n - 1) {
+                        client.send("UPNEXT move " + std::to_string(c) + " " + std::to_string(c + 1)); c++;
+                    } else if (code == KEY_D) {
+                        client.send("UPNEXT remove " + std::to_string(c));
+                    } else if (enter) {
+                        client.send("UPNEXT jump " + std::to_string(c));
+                        uistate.queue = false;
+                        if (!settings.split_screen) uistate.view = View::NowPlaying;
+                    }
+                    clamp_cursor(c, uistate.queue_scroll, total, queue_visible_rows());
+                } else if (enter) {
+                    client.send("UPNEXT clear");
+                    c = 0; uistate.queue_scroll = 0;
+                    show_toast("Queue cleared");
+                }
+                continue;
+            }
+
+            // --- Add-server form ---
+            if (uistate.srvform) {
+                std::string* fields[10] = {nullptr, &uistate.sf_host, nullptr, &uistate.sf_port, &uistate.sf_user,
+                                           &uistate.sf_pass, &uistate.sf_name, nullptr, nullptr, nullptr};
+                int& c = uistate.srvform_cursor;
+                if (uistate.srvform_edit >= 0) {          // typing into a field
+                    std::string& t = *fields[uistate.srvform_edit];
+                    if (code == KEY_ENTER || code == KEY_KPENTER || code == KEY_ESC) uistate.srvform_edit = -1;
+                    else if (code == KEY_BACKSPACE) { if (!t.empty()) t.pop_back(); }
+                    else {
+                        const char ch = key_char(code, kbd.shift());
+                        const bool digits_only = uistate.srvform_edit == 3;
+                        if (ch && t.size() < 120 && (!digits_only || (ch >= '0' && ch <= '9'))) t.push_back(ch);
+                    }
+                    continue;
+                }
+                if (uistate.srvform_busy) continue;       // waiting for the server check
+                const int n = srvform_row_count();
+                if (up)   { c = (c + n - 1) % n; continue; }
+                if (down) { c = (c + 1) % n; continue; }
+                if (code == KEY_ESC) { uistate.srvform = false; continue; }
+                if (code == KEY_ENTER || code == KEY_KPENTER || code == KEY_SPACE || left || right) {
+                    uistate.srvform_status.clear();
+                    if (fields[c]) uistate.srvform_edit = c;
+                    else if (c == 0) uistate.sf_jellyfin = !uistate.sf_jellyfin;
+                    else if (c == 2) uistate.sf_https = !uistate.sf_https;
+                    else if (c == 7) uistate.sf_insecure = !uistate.sf_insecure;
+                    else if (c == 9) uistate.srvform = false;
+                    else if (c == 8) {
+                        if (uistate.sf_host.empty() || uistate.sf_user.empty()) {
+                            uistate.srvform_status = "Enter the address and username first";
+                            continue;
+                        }
+                        std::string url = uistate.sf_host;
+                        if (url.find("://") == std::string::npos)
+                            url = (uistate.sf_https ? "https://" : "http://") + url;
+                        if (!uistate.sf_port.empty()) {
+                            const size_t slash = url.find('/', url.find("://") + 3);
+                            url.insert(slash == std::string::npos ? url.size() : slash, ":" + uistate.sf_port);
+                        }
+                        client.send(std::string("SRVADD ") + (uistate.sf_jellyfin ? "jellyfin" : "subsonic") + "\t" +
+                                    uistate.sf_name + "\t" + url + "\t" + uistate.sf_user +
+                                    "\t" + uistate.sf_pass + "\t" + (uistate.sf_insecure ? "1" : "0"));
+                        uistate.srvform_busy = true;
+                        uistate.srvform_status = "Connecting to the server...";
+                    }
+                }
+                continue;
+            }
+
+            // --- Sources ---
+            if (uistate.sources) {
+                const int n = (int)model.sources.size();
+                const int total = n + 1;                   // + "Add Navidrome server"
+                int& c = uistate.sources_cursor;
+                const bool armed = uistate.pending_remove >= 0;
+                if (code != KEY_D) uistate.pending_remove = -1;
+                if (up)   { c = (c + total - 1) % total; continue; }
+                if (down) { c = (c + 1) % total; continue; }
+                if (code == KEY_ESC) { uistate.sources = false; open_menu(3); continue; }
+                const bool enter = code == KEY_ENTER || code == KEY_KPENTER || code == KEY_SPACE;
+                if (c == n) {                              // add a server
+                    if (enter) {
+                        uistate.srvform = true; uistate.srvform_cursor = 0; uistate.srvform_edit = -1;
+                        uistate.sf_host.clear(); uistate.sf_port.clear(); uistate.sf_user.clear();
+                        uistate.sf_pass.clear(); uistate.sf_name.clear();
+                        uistate.sf_https = true; uistate.sf_insecure = false; uistate.sf_jellyfin = false;
+                        uistate.srvform_busy = false; uistate.srvform_status.clear();
+                    }
+                    continue;
+                }
+                if (c >= n) continue;
+                const SourceItem& s = model.sources[c];
+                const bool server = s.type == "subsonic" || s.type == "jellyfin";
+                if (enter && !s.active) {
+                    client.send("SOURCE use " + s.id);
+                    show_toast("Using " + s.name);
+                    uistate.selected = 0; uistate.scroll = 0;
+                } else if (server && code == KEY_T) {
+                    client.send("SRVTEST " + s.id);
+                    show_toast("Checking " + s.name + "...");
+                } else if (code == KEY_R && s.active) {
+                    client.send("RESCAN");
+                    show_toast("Syncing " + s.name);
+                } else if (server && code == KEY_D) {
+                    if (armed && uistate.pending_remove == c) {
+                        client.send("SRVREMOVE " + s.id);
+                        show_toast("Removed " + s.name);
+                        uistate.pending_remove = -1;
+                        c = 0;
+                    } else {
+                        uistate.pending_remove = c;
+                        show_toast("Press d again to remove " + s.name);
+                    }
+                }
+                continue;
+            }
+
             // --- Main menu (key 8) ---
             if (uistate.menu) {
                 const int n = menu_item_count();
@@ -255,10 +442,16 @@ int main(int, char**) {
                     const int c = uistate.menu_cursor;
                     uistate.menu = false;
                     if (c == 0) open_browse(0);
-                    else if (c == 1) open_plpick(target_track());
-                    else if (c == 2) open_settings(0);
-                    else if (c == 3) { uistate.help = true; uistate.help_scroll = 0; }
-                    else if (c == 4) uistate.about = true;
+                    else if (c == 1) open_search();
+                    else if (c == 2) { uistate.queue = true; uistate.queue_cursor = 0; uistate.queue_scroll = 0; }
+                    else if (c == 3) {
+                        uistate.sources = true; uistate.sources_cursor = 0;
+                        client.send("SOURCES");
+                    }
+                    else if (c == 4) open_plpick(target_track());
+                    else if (c == 5) open_settings(SP_ROOT, 0);
+                    else if (c == 6) { uistate.help = true; uistate.help_scroll = 0; }
+                    else if (c == 7) uistate.about = true;
                 }
                 continue;
             }
@@ -285,27 +478,32 @@ int main(int, char**) {
                 continue;
             }
 
-            // --- Settings submenu ---
+            // --- Settings pages ---
             if (uistate.settings_open) {
-                const int n = settings_item_count();
+                const int n = spage_count(uistate.spage);
+                // Back: a sub-page returns to its row in Settings, Settings returns to Menu.
+                auto go_back = [&]() {
+                    if (uistate.spage != SP_ROOT) open_settings(SP_ROOT, spage_root_row(uistate.spage));
+                    else { uistate.settings_open = false; open_menu(5); }
+                };
                 if (up)   { uistate.settings_cursor = (uistate.settings_cursor + n - 1) % n; follow(uistate.settings_cursor, uistate.settings_scroll); continue; }
                 if (down) { uistate.settings_cursor = (uistate.settings_cursor + 1) % n; follow(uistate.settings_cursor, uistate.settings_scroll); continue; }
-                if (code == KEY_ESC) { uistate.settings_open = false; settings.save(); open_menu(2); continue; }
+                if (code == KEY_ESC) { settings.save(); go_back(); continue; }
                 if (activate) {
-                    switch (uistate.settings_cursor) {
-                        case 0: settings.split_screen = !settings.split_screen; break;
-                        case 1: settings.show_art = !settings.show_art; break;
-                        case 2: settings.visualizer = !settings.visualizer; send_viz(); break;
-                        case 3: uistate.settings_open = false; uistate.appearance = true;
-                                uistate.appearance_cursor = 0; break;
-                        case 4: settings.web_streamer = !settings.web_streamer;
-                                client.send(settings.web_streamer ? "WEB on" : "WEB off"); break;
-                        case 5: uistate.settings_open = false; uistate.folders = true;
-                                uistate.folders_cursor = 0; client.send("FOLDERS"); break;
-                        case 6: client.send("RESCAN"); break;
-                        case 7: uistate.settings_open = false; open_menu(2); break;
-                    }
+                    const SResult res = spage_activate(uistate.spage, uistate.settings_cursor,
+                                                       left ? -1 : 1, settings, model,
+                                                       [&](const std::string& c) { client.send(c); });
                     settings.save();
+                    switch (res.act) {
+                        case SAct::OpenPage: open_settings(res.page, 0); break;
+                        case SAct::Appearance: uistate.settings_open = false; uistate.appearance = true;
+                                               uistate.appearance_cursor = 0; break;
+                        case SAct::Folders: uistate.settings_open = false; uistate.folders = true;
+                                            uistate.folders_cursor = 0; client.send("FOLDERS"); break;
+                        case SAct::Rescan: show_toast("Rescanning library"); break;
+                        case SAct::Back: go_back(); break;
+                        default: break;
+                    }
                     clamp_selection(model, uistate, active_rows());
                 }
                 continue;
@@ -317,7 +515,7 @@ int main(int, char**) {
                 if (down) { uistate.appearance_cursor = (uistate.appearance_cursor + 1) % 4; continue; }
                 if (code == KEY_ESC) {
                     uistate.appearance = false; settings.save();
-                    open_settings(3);
+                    open_settings(SP_DISPLAY, 3);
                     continue;
                 }
                 int dir = 0;
@@ -386,7 +584,7 @@ int main(int, char**) {
 
             // --- About screen ---
             if (uistate.about) {
-                if (code == KEY_ESC) { uistate.about = false; open_menu(4); }
+                if (code == KEY_ESC) { uistate.about = false; open_menu(7); }
                 continue;
             }
 
@@ -434,7 +632,7 @@ int main(int, char**) {
                     client.send("DELFOLDER " + model.folders[uistate.folders_cursor]);
                     continue;
                 }
-                if (code == KEY_ESC) { uistate.folders = false; open_settings(5); continue; }
+                if (code == KEY_ESC) { uistate.folders = false; open_settings(SP_LIBRARY, 0); continue; }
                 continue;
             }
 
@@ -447,22 +645,24 @@ int main(int, char**) {
                 if (up)   { uistate.selected--; clamp_selection(model, uistate, active_rows()); continue; }
                 if (down) { uistate.selected++; clamp_selection(model, uistate, active_rows()); continue; }
             }
+            const std::string seek = std::to_string(model.cfg("seek_step", 5));
+            const std::string vol = std::to_string(model.cfg("volume_step", 5));
             if (settings.split_screen) {
-                if (left)  { client.send("SEEKREL -5"); continue; }
-                if (right) { client.send("SEEKREL 5");  continue; }
+                if (left)  { client.send("SEEKREL -" + seek); continue; }
+                if (right) { client.send("SEEKREL " + seek);  continue; }
             } else if (uistate.view == View::Library) {
                 if (left)  { uistate.selected -= active_rows(); clamp_selection(model, uistate, active_rows()); continue; }
                 if (right) { uistate.selected += active_rows(); clamp_selection(model, uistate, active_rows()); continue; }
             } else {  // full-screen now playing
-                if (left)  { client.send("SEEKREL -5"); continue; }
-                if (right) { client.send("SEEKREL 5");  continue; }
-                if (up)    { client.send("VOLREL 5");   continue; }
-                if (down)  { client.send("VOLREL -5");  continue; }
+                if (left)  { client.send("SEEKREL -" + seek); continue; }
+                if (right) { client.send("SEEKREL " + seek);  continue; }
+                if (up)    { client.send("VOLREL " + vol);    continue; }
+                if (down)  { client.send("VOLREL -" + vol);   continue; }
             }
 
             switch (code) {
-                case KEY_VOLUMEUP: case KEY_EQUAL: case KEY_KPPLUS: client.send("VOLREL 5"); break;
-                case KEY_VOLUMEDOWN: case KEY_MINUS: case KEY_KPMINUS: client.send("VOLREL -5"); break;
+                case KEY_VOLUMEUP: case KEY_EQUAL: case KEY_KPPLUS: client.send("VOLREL " + vol); break;
+                case KEY_VOLUMEDOWN: case KEY_MINUS: case KEY_KPMINUS: client.send("VOLREL -" + vol); break;
                 case KEY_ESC:
                     running = false;  // split/now-playing: exit; library handled below
                     if (!settings.split_screen && uistate.view == View::Library) {
@@ -491,6 +691,15 @@ int main(int, char**) {
                     }
                     break;
                 case KEY_A: open_plpick(target_track()); break;
+                case KEY_SLASH: open_search(); break;
+                case KEY_Q: {
+                    const int idx = target_track();
+                    if (idx >= 0) {
+                        client.send("UPNEXT add " + std::to_string(idx));
+                        show_toast("Added to Up next");
+                    }
+                    break;
+                }
                 case KEY_D:
                     if (model.queue_kind == "playlist") {
                         const int idx = target_track();
@@ -521,6 +730,28 @@ int main(int, char**) {
                 }
                 clamp_selection(model, uistate, active_rows());
                 dirty = true;
+                if (model.error_seq != last_error_seq) {   // show daemon errors as a toast
+                    last_error_seq = model.error_seq;
+                    uistate.toast = model.last_error;
+                    uistate.toast_ms = now_ms();
+                }
+                if (model.srv_seq != last_srv_seq) {       // reply to add / test server
+                    last_srv_seq = model.srv_seq;
+                    if (uistate.srvform && uistate.srvform_busy) {
+                        uistate.srvform_busy = false;
+                        if (model.srv_ok) {
+                            uistate.srvform = false;
+                            client.send("SOURCE use " + model.srv_msg);   // start using it
+                            uistate.toast = "Connected - loading songs";
+                            uistate.selected = 0; uistate.scroll = 0;
+                        } else {
+                            uistate.srvform_status = "Failed: " + model.srv_msg;
+                        }
+                    } else {
+                        uistate.toast = model.srv_ok ? "Server is reachable" : "Failed: " + model.srv_msg;
+                    }
+                    uistate.toast_ms = now_ms();
+                }
             }
         } else if (--reconnect_cooldown <= 0) {
             reconnect_cooldown = 16;
@@ -537,6 +768,8 @@ int main(int, char**) {
                         : uistate.menu ? 2 : uistate.help ? 6
                         : uistate.settings_open ? 7 : uistate.grouplist ? 8 : uistate.about ? 9
                         : uistate.plpick ? 10 : uistate.browse_open ? 11
+                        : uistate.search ? 12 : uistate.queue ? 13 : uistate.sources ? 14
+                        : uistate.srvform ? 15
                         : (uistate.view == View::Library ? 1 : 0);
         if (sid != last_screen) { last_screen = sid; uistate.transition_ms = t; dirty = true; }
 

@@ -4,9 +4,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+struct NetStream;
 
 class Player {
 public:
@@ -23,10 +27,19 @@ public:
         bool muted = false;
         Repeat repeat = Repeat::Off;
         bool shuffle = false;
+        bool buffering = false;  // network stream connecting or refilling
+        std::string stream_title;  // radio "now playing", if the station sends it
     };
 
     bool init();
     void uninit();
+
+    // Where a track's audio comes from: a file path, or an http(s) URL that is
+    // opened off the main thread and buffered. Defaults to Track::path.
+    void set_resolver(std::function<std::string(const Track&)> r) { resolver_ = std::move(r); }
+    void set_buffer_ms(int ms) { buffer_ms_ = ms; }
+    // Last playback error (e.g. "could not connect"); cleared when read.
+    std::string take_error();
 
     void set_library(std::vector<Track> tracks);
     const std::vector<Track>& library() const { return lib_; }
@@ -39,12 +52,26 @@ public:
     void next();
     void prev();
     void play_index(int i);
+    // Load track `i`, seek to `pos_ms`, and either start playing or stay paused.
+    void cue(int i, long pos_ms, bool start);
+    // "Previous" restarts the current song if more than this many seconds in (0 = never).
+    void set_prev_restart(int seconds) { prev_restart_s_ = seconds; }
     // Play a specific set of library indices as a self-contained queue
     // (next/prev stay within it; repeat-all loops it). Empty clears the queue.
     void play_queue(const std::vector<int>& indices);
     // Replace the queue without interrupting the current track.
     void set_queue(const std::vector<int>& indices);
     const std::vector<int>& queue() const { return queue_; }
+
+    // "Up next": songs that play right after the current one, before the
+    // context (library / album / playlist) continues.
+    const std::vector<int>& upnext() const { return upnext_; }
+    void upnext_add(int i);              // to the end
+    void upnext_play_next(int i);        // to the front
+    void upnext_remove(int pos);
+    void upnext_move(int from, int to);
+    void upnext_jump(int pos);           // play item `pos` now, dropping those before it
+    void upnext_clear() { upnext_.clear(); }
 
     void seek_abs(double seconds);
     void seek_rel(double delta_seconds);
@@ -74,7 +101,9 @@ public:
     int poll_button();
 
 private:
-    void load_and_play(int index);
+    void load_and_play(int index, bool start = true);
+    void start_net_load(const std::string& url, bool start);
+    void finish_net_load();      // main thread: attach a stream the loader opened
     void unload();
     void rebuild_order();
     int order_pos_of(int index) const;
@@ -97,6 +126,17 @@ private:
     bool decoder_ready_ = false;
     bool ended_handled_ = false;
 
+    // Network playback.
+    struct LoadJob;                        // a connect running on a helper thread
+    std::function<std::string(const Track&)> resolver_;
+    std::shared_ptr<LoadJob> job_;
+    NetStream* net_ = nullptr;             // attached stream (owned)
+    bool loading_ = false;
+    long pending_seek_ms_ = 0;             // seek to apply once the stream attaches
+    int buffer_ms_ = 4000;
+    int failures_ = 0;                     // consecutive tracks that failed to open
+    std::string error_;
+
     // Visualizer analysis ring (mono) written by the audio thread.
     bool viz_on_ = false;
     std::mutex analysis_mutex_;
@@ -113,6 +153,7 @@ private:
     std::vector<Track> lib_;
     std::vector<int> order_;   // playback order (identity, or shuffled)
     std::vector<int> queue_;   // active queue (library indices); empty = whole library
+    std::vector<int> upnext_;  // user-added songs to play next (library indices)
     int order_pos_ = -1;       // position within order_ of the current track
 
     Play play_ = Play::Stopped;
@@ -121,4 +162,5 @@ private:
     bool muted_ = false;
     Repeat repeat_ = Repeat::Off;
     bool shuffle_ = false;
+    int prev_restart_s_ = 3;
 };

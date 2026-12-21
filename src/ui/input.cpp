@@ -57,7 +57,12 @@ int Keyboard::next_key() {
     while (true) {
         ssize_t n = ::read(fd_, &ev, sizeof(ev));
         if (n != (ssize_t)sizeof(ev)) return -1;   // EAGAIN or short read: drained
-        if (ev.type == EV_KEY && ev.value == 1)
+        if (ev.type != EV_KEY) continue;
+        if (ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT) {
+            shift_ = ev.value != 0;
+            continue;
+        }
+        if (ev.value == 1)
             return ev.code;                        // 1 = key press (ignore autorepeat)
     }
 }
